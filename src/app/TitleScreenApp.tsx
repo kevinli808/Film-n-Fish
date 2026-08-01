@@ -492,7 +492,7 @@ function TitleLogo() {
             lineHeight: 1.2,
           }}
         >
-          FILM N FIN
+          FILM 'N FIN
         </h1>
       </div>
 
@@ -526,7 +526,7 @@ function TitleLogo() {
 // screen and the compact options panel, then hands off to the bridge component
 // when the player wants to start or reset progress.
 
-export default function App() {
+export default function App({ onResetProgress }: { onResetProgress?: () => void }) {
   const [screen, setScreen] = useState<Screen>("title");
   const [introVisible, setIntroVisible] = useState(false);
 
@@ -585,7 +585,7 @@ export default function App() {
           <MenuButton variant="secondary" titleAction="options" onClick={() => setScreen("options")}>
             ⚙ &nbsp; OPTIONS
           </MenuButton>
-          <MenuButton variant="danger" titleAction="quit">
+          <MenuButton variant="danger" titleAction="quit" onClick={onResetProgress}>
             ✕ &nbsp; QUIT
           </MenuButton>
         </div>

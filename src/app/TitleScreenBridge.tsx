@@ -203,7 +203,7 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
           pointer-events: none !important;
         }
       `}</style>
-      <TitleScreenApp />
+      <TitleScreenApp onResetProgress={onResetProgress} />
       <div className="sp-title-version-tag">v0.1.0 · EARLY ACCESS</div>
     </div>
   );

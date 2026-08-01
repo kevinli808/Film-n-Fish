@@ -145,101 +145,83 @@ function mkAudio() {
 
 type DrawFn=(ctx:CanvasRenderingContext2D,x:number,y:number,t:number)=>void;
 
+function drawPoly(ctx:CanvasRenderingContext2D, points:Array<[number,number]>, fill:string, stroke?:string) {
+  ctx.beginPath();
+  points.forEach(([px,py],i)=>{ if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); });
+  ctx.closePath();
+  ctx.fillStyle=fill;
+  ctx.fill();
+  if(stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=2; ctx.stroke(); }
+}
+
+function drawLowPolyEye(ctx:CanvasRenderingContext2D,x:number,y:number,size:number){
+  ctx.fillStyle="#ffffff"; ctx.beginPath(); ctx.arc(x,y,size,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#1f2430"; ctx.beginPath(); ctx.arc(x+size*0.28,y-size*0.12,size*0.45,0,Math.PI*2); ctx.fill();
+}
+
 const drawSoggyFrog:DrawFn=(ctx,x,y,t)=>{
   const b=Math.sin(t*1.5)*3; ctx.save(); ctx.translate(x,y+b);
-  ctx.fillStyle="#5fb86e"; ctx.beginPath(); ctx.ellipse(0,5,36,30,0,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#a8deb0"; ctx.beginPath(); ctx.ellipse(0,14,20,16,0,0,Math.PI*2); ctx.fill();
-  for(const ex of[-17,17]){
-    ctx.fillStyle="#d8f0dc"; ctx.beginPath(); ctx.arc(ex,-20,13,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle="#1a2a1a"; ctx.beginPath(); ctx.arc(ex+2,-19,6,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex+4,-21,2.5,0,Math.PI*2); ctx.fill();
-  }
-  ctx.strokeStyle="#3d8a50"; ctx.lineWidth=2.5; ctx.lineCap="round";
-  ctx.beginPath(); ctx.arc(0,8,15,0.1,Math.PI-0.1); ctx.stroke();
-  const d=Math.sin(t*2.8)*0.5+0.5;
-  ctx.fillStyle=`rgba(80,190,230,${0.65+d*0.35})`; ctx.beginPath(); ctx.arc(14,28+d*8,4-d*1.8,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#5aaf6e";
-  ctx.beginPath(); ctx.ellipse(-30,24,14,8,-0.4,0,Math.PI*2); ctx.fill();
-  ctx.beginPath(); ctx.ellipse(30,24,14,8,0.4,0,Math.PI*2); ctx.fill();
+  drawPoly(ctx,[[-34,-4],[-20,-24],[-2,-28],[24,-20],[34,-2],[28,16],[10,24],[-6,24],[-22,18],[-32,6]],"#4f9b5c","#24482f");
+  drawPoly(ctx,[[-12,-8],[-2,-18],[10,-10],[10,6],[-2,10],[-12,2]],"#6bc97a","#24482f");
+  drawPoly(ctx,[[-24,0],[-16,-8],[-8,-4],[-12,8],[-22,10]],"#4b7a4a");
+  drawPoly(ctx,[[14,-4],[24,-12],[32,0],[28,10],[18,10]],"#4b7a4a");
+  drawLowPolyEye(ctx,-12,-4,6); drawLowPolyEye(ctx,12,-4,6);
+  drawPoly(ctx,[[-18,14],[-8,24],[0,20],[-8,10]],"#3f6b45");
+  drawPoly(ctx,[[8,14],[18,24],[26,20],[18,10]],"#3f6b45");
+  ctx.fillStyle="#f4d36e"; ctx.beginPath(); ctx.moveTo(0,2); ctx.lineTo(18,18); ctx.lineTo(6,20); ctx.closePath(); ctx.fill();
   ctx.restore();
 };
 const drawSunsetGuppy:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*2.2)*5,w=Math.sin(t*3.5)*0.14; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
-  const tw=Math.sin(t*4)*8; ctx.fillStyle="#e06840";
-  ctx.beginPath(); ctx.moveTo(-28,0); ctx.bezierCurveTo(-55+tw,-24,-60+tw,-10,-52,0); ctx.bezierCurveTo(-60+tw,10,-55+tw,24,-28,0); ctx.fill();
-  const bg=ctx.createLinearGradient(-28,-22,28,18);
-  bg.addColorStop(0,"#ffd878"); bg.addColorStop(0.45,"#ff9050"); bg.addColorStop(1,"#df5080");
-  ctx.fillStyle=bg; ctx.beginPath(); ctx.ellipse(0,0,33,21,0,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="rgba(255,170,80,0.82)"; ctx.beginPath(); ctx.moveTo(4,-20); ctx.lineTo(14,-38); ctx.lineTo(22,-20); ctx.closePath(); ctx.fill();
-  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(22,-5,9,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#1a1a1a"; ctx.beginPath(); ctx.arc(24,-5,5,0,Math.PI*2); ctx.fill();
+  const b=Math.sin(t*2.2)*4,w=Math.sin(t*3.4)*0.16; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
+  drawPoly(ctx,[[-38,-4],[-30,-20],[-4,-24],[24,-12],[34,0],[24,12],[-4,24],[-30,20],[-38,4]],"#ff8c4b","#8f3f1f");
+  drawPoly(ctx,[[-24,-8],[-12,-18],[8,-12],[18,-2],[8,10],[-12,16],[-24,8]],"#ffd36b","#8f3f1f");
+  drawPoly(ctx,[[-20,0],[-12,-8],[-4,0],[-12,8]],"#ff6f3e");
+  drawPoly(ctx,[[10,-18],[22,-8],[30,-18]],"#ffb66b");
+  drawLowPolyEye(ctx,18,-3,5);
+  drawPoly(ctx,[[18,10],[28,18],[22,4]],"#ff7d4a");
   ctx.restore();
 };
 const drawDerpyAxolotl:DrawFn=(ctx,x,y,t)=>{
   const b=Math.sin(t*1.2)*4; ctx.save(); ctx.translate(x,y+b);
-  ctx.fillStyle="#ffaabf"; ctx.beginPath(); ctx.moveTo(-22,12); ctx.bezierCurveTo(-58,2,-65,28,-42,22); ctx.bezierCurveTo(-58,38,-30,35,-22,18); ctx.closePath(); ctx.fill();
-  ctx.fillStyle="#ffb8cc"; ctx.beginPath(); ctx.ellipse(0,6,40,26,0,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#ffdce8"; ctx.beginPath(); ctx.ellipse(5,12,25,16,0,0,Math.PI*2); ctx.fill();
-  for(let gi=0;gi<3;gi++){
-    const gx=-18+gi*13; ctx.strokeStyle=["#ff6090","#ff70a0","#ff80b0"][gi]; ctx.lineWidth=3.5;
-    ctx.beginPath(); ctx.moveTo(gx,-14); ctx.lineTo(gx,-40+gi*2); ctx.stroke();
-    for(let j=0;j<3;j++){
-      const gy=-20-j*7,sw=Math.sin(t*2.2+gi+j*0.7)*5; ctx.lineWidth=2;
-      ctx.beginPath(); ctx.moveTo(gx,gy); ctx.lineTo(gx+9+sw,gy-5); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(gx,gy); ctx.lineTo(gx-9-sw,gy-5); ctx.stroke();
-    }
-  }
-  for(const ex of[-14,18]){
-    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex,-8,12,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle="#2a1a2a"; ctx.beginPath(); ctx.arc(ex+(ex<0?3:-3),-7,6,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex+(ex<0?5:-1),-10,2.5,0,Math.PI*2); ctx.fill();
-  }
-  ctx.strokeStyle="#d06080"; ctx.lineWidth=3; ctx.lineCap="round";
-  ctx.beginPath(); ctx.arc(3,6,18,0.05,Math.PI-0.05); ctx.stroke();
+  drawPoly(ctx,[[-34,-4],[-24,-20],[-8,-24],[12,-16],[28,-4],[24,10],[10,20],[-8,20],[-24,12]],"#ff7aa7","#b64b6a");
+  drawPoly(ctx,[[-16,-6],[-6,-14],[8,-8],[10,4],[-2,10],[-14,6]],"#ffb4cb","#b64b6a");
+  drawPoly(ctx,[[-28,4],[-40,12],[-36,-2],[-24,-6]],"#ff5b90");
+  drawPoly(ctx,[[10,10],[20,18],[18,2]],"#ff87aa");
+  drawLowPolyEye(ctx,-8,-2,5); drawLowPolyEye(ctx,12,-2,5);
+  drawPoly(ctx,[[-2,12],[8,24],[10,12]],"#ff5b90");
+  drawPoly(ctx,[[-4,-16],[-14,-28],[-20,-18]],"#ff5b90");
+  drawPoly(ctx,[[-2,-16],[8,-28],[12,-18]],"#ff5b90");
   ctx.restore();
 };
 const drawMossyTurtle:DrawFn=(ctx,x,y,t)=>{
   const b=Math.sin(t*0.8)*2; ctx.save(); ctx.translate(x,y+b);
-  ctx.fillStyle="#4a7a4a"; ctx.beginPath(); ctx.ellipse(0,0,46,37,0,0,Math.PI*2); ctx.fill();
-  ctx.strokeStyle="#2a5a2a"; ctx.lineWidth=1.8;
-  [[0,-24],[20,-14],[20,14],[0,24],[-20,14],[-20,-14]].forEach(([sx,sy])=>{
-    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(sx,sy); ctx.stroke();
-  });
-  ctx.fillStyle="#7dba5a";
-  [[8,-26],[26,4],[-22,-16],[4,29]].forEach(([mx,my])=>{ ctx.beginPath(); ctx.arc(mx,my,5,0,Math.PI*2); ctx.fill(); });
-  ctx.fillStyle="#5aa05a"; ctx.beginPath(); ctx.ellipse(36,-4,19,14,0.25,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(44,-10,7,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#1a2a1a"; ctx.beginPath(); ctx.arc(45,-9,3.5,0,Math.PI*2); ctx.fill();
+  drawPoly(ctx,[[-36,-8],[-24,-26],[-2,-28],[22,-22],[34,-6],[30,12],[14,24],[-4,26],[-24,14]],"#4e7f49","#2f4a2f");
+  drawPoly(ctx,[[-20,-10],[-12,-20],[-2,-14],[2,-2],[-10,0]],"#6aaa55");
+  drawPoly(ctx,[[6,-12],[18,-18],[20,-2],[10,2]],"#6aaa55");
+  drawPoly(ctx,[[-14,6],[-8,18],[2,12],[-4,2]],"#6aaa55");
+  drawPoly(ctx,[[8,8],[18,16],[18,4]],"#6aaa55");
+  drawLowPolyEye(ctx,14,-5,5); drawLowPolyEye(ctx,26,-5,5);
+  drawPoly(ctx,[[18,-4],[30,-8],[30,2]],"#5a9052");
   ctx.restore();
 };
 const drawCosmicKoi:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*1.8)*6,w=Math.sin(t*2.8)*0.1; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
-  const aura=ctx.createRadialGradient(0,0,15,0,0,100);
-  aura.addColorStop(0,"rgba(160,80,255,0.28)"); aura.addColorStop(1,"rgba(40,0,120,0)");
-  ctx.fillStyle=aura; ctx.beginPath(); ctx.arc(0,0,100,0,Math.PI*2); ctx.fill();
-  const tw=Math.sin(t*3.2)*14; ctx.fillStyle="#7050c0";
-  ctx.beginPath(); ctx.moveTo(-28,0); ctx.bezierCurveTo(-58+tw,-26,-64+tw,-8,-56,0); ctx.bezierCurveTo(-64+tw,8,-58+tw,26,-28,0); ctx.fill();
-  const kg=ctx.createLinearGradient(-28,-24,28,24);
-  kg.addColorStop(0,"#c8a8ff"); kg.addColorStop(0.35,"#8858e8"); kg.addColorStop(1,"#ff78ff");
-  ctx.fillStyle=kg; ctx.beginPath(); ctx.ellipse(0,0,36,22,0,0,Math.PI*2); ctx.fill();
-  [[8,-9],[16,5],[-6,11],[-16,-5],[0,-15]].forEach(([sx,sy])=>{
-    const a=0.5+Math.sin(t*1.8+sx*0.5)*0.4;
-    ctx.fillStyle=`rgba(255,255,255,${a})`; ctx.beginPath(); ctx.arc(sx,sy,2.5+Math.sin(t*2.5+sx*0.4)*1.5,0,Math.PI*2); ctx.fill();
-  });
-  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(25,-5,10,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#2a001a"; ctx.beginPath(); ctx.arc(26,-5,6,0,Math.PI*2); ctx.fill();
+  const b=Math.sin(t*1.8)*5,w=Math.sin(t*2.8)*0.12; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
+  drawPoly(ctx,[[-38,-6],[-28,-22],[-2,-24],[24,-12],[34,0],[24,12],[-2,24],[-28,22],[-38,6]],"#7f5fe2","#4a2d8f");
+  drawPoly(ctx,[[-22,-8],[-10,-16],[6,-12],[16,-2],[6,10],[-10,16],[-22,8]],"#c6a8ff","#4a2d8f");
+  drawPoly(ctx,[[-28,0],[-40,8],[-38,-8]],"#9b7aff");
+  drawPoly(ctx,[[10,-16],[24,-8],[30,-16]],"#f3c6ff");
+  drawLowPolyEye(ctx,20,-2,5);
+  drawPoly(ctx,[[12,10],[22,18],[20,4]],"#9b7aff");
   ctx.restore();
 };
 const drawGlitchyDuck:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*2.1)*3,glitch=Math.sin(t*6.7)>0.62; ctx.save(); ctx.translate(x,y+b);
-  if(glitch){ ctx.save(); ctx.globalAlpha=0.45; ctx.fillStyle="rgba(255,0,80,0.6)"; ctx.save(); ctx.translate(-4,0); ctx.beginPath(); ctx.ellipse(0,8,38,30,0,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.ellipse(22,-18,22,20,0.3,0,Math.PI*2); ctx.fill(); ctx.restore(); ctx.restore(); }
-  ctx.fillStyle="#ffe040"; ctx.beginPath(); ctx.ellipse(0,8,38,30,0,0,Math.PI*2); ctx.fill();
-  ctx.beginPath(); ctx.ellipse(22,-18,22,20,0.3,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#ff8c00"; ctx.beginPath(); ctx.ellipse(40,-14,15,7,0.1,0,Math.PI*2); ctx.fill();
-  ctx.strokeStyle="#c06000"; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(28,-14); ctx.lineTo(50,-14); ctx.stroke();
-  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(28,-23,7,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#1a1a1a"; ctx.beginPath(); ctx.arc(29,-22,3.5,0,Math.PI*2); ctx.fill();
-  if(glitch){ ctx.fillStyle="rgba(0,255,255,0.1)"; ctx.fillRect(-45,-6,90,9); }
+  const b=Math.sin(t*2.1)*3; ctx.save(); ctx.translate(x,y+b);
+  drawPoly(ctx,[[-28,0],[-20,-18],[-2,-24],[20,-18],[34,-8],[30,8],[18,20],[2,24],[-20,20],[-30,8]],"#f2d35b","#a46a12");
+  drawPoly(ctx,[[14,-12],[32,-10],[24,0]],"#f8b24f");
+  drawPoly(ctx,[[24,-10],[40,-6],[32,2]],"#f2d35b");
+  drawLowPolyEye(ctx,8,-6,5); drawLowPolyEye(ctx,22,-6,5);
+  drawPoly(ctx,[[-8,4],[-20,12],[-16,-2]],"#f0b93d");
+  ctx.fillStyle="#4c4f6b"; ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(16,8); ctx.lineTo(0,14); ctx.closePath(); ctx.fill();
   ctx.restore();
 };
 const DRAW_FNS:Record<string,DrawFn>={soggy_frog:drawSoggyFrog,sunset_guppy:drawSunsetGuppy,derpy_axolotl:drawDerpyAxolotl,mossy_turtle:drawMossyTurtle,cosmic_koi:drawCosmicKoi,glitchy_duck:drawGlitchyDuck};
@@ -499,14 +481,18 @@ function buildScene(container:HTMLDivElement) {
   };
 
   // Grove 1: NW bank (large dense grove)
-  [[-8,5],[-10,3],[-12,6],[-9,8],[-11,10],[-7,7],[-13,3],[-14,7],[-10,11],[-8,12]].forEach(([x,z],i)=>{
+  [[-10,3],[-12,6],[-11,10],[-13,3],[-14,7],[-10,11],[-8,12]].forEach(([x,z],i)=>{
     if(onLand(x,z,1.5)) scene.add(makePine(x,z,4+Math.random()*3,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
   });
   // Grove 2: NE bank
   [[8,4],[10,2],[12,5],[9,7],[11,9],[7,6],[14,4],[13,8]].forEach(([x,z])=>{
     if(onLand(x,z,1.5)) scene.add(makePine(x,z,3.5+Math.random()*2.5,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
   });
-  // Grove 3: Deep behind pond
+  // Grove 3: Far grass field (opposite side of pond)
+  [[-6,14],[-2,15],[2,16],[6,15],[-10,13],[-4,17],[4,18],[8,16],[-8,16],[0,18],[-12,12],[10,14],[-14,14],[12,15]].forEach(([x,z])=>{
+    if(onLand(x,z,1.5)) scene.add(makePine(x,z,3.5+Math.random()*2.8,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
+  });
+  // Grove 4: Deep behind pond
   [[-5,-14],[-3,-15],[0,-16],[3,-15],[5,-14],[-7,-13],[6,-13],[-2,-17],[2,-17],[-4,-16],[4,-16]].forEach(([x,z])=>{
     if(onLand(x,z,1)) scene.add(makePine(x,z,5+Math.random()*3.5,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
   });
@@ -671,9 +657,9 @@ function buildScene(container:HTMLDivElement) {
 
   // ── Character — rotation.y=PI faces toward pond (-Z) ──────
   const char=new THREE.Group();
-  const addPart=(w:number,h:number,d:number,c:number,px:number,py:number,pz:number,rx=0,ry=0,rz=0)=>{
+  const addPart=(w:number,h:number,d:number,c:number,px:number,py:number,pz:number,rx=0,ry=0,rz=0,parent:THREE.Object3D=char)=>{
     const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),fm(c));
-    m.position.set(px,py,pz); m.rotation.set(rx,ry,rz); m.castShadow=true; char.add(m); return m;
+    m.position.set(px,py,pz); m.rotation.set(rx,ry,rz); m.castShadow=true; parent.add(m); return m;
   };
   addPart(0.65,0.75,0.45,0x3a5878,0,1.38,0);      // torso
   addPart(0.6,0.58,0.54,0xf0c880,0,2.05,0);        // head
@@ -682,11 +668,13 @@ function buildScene(container:HTMLDivElement) {
   addPart(0.54,0.08,0.54,0xb87020,0,2.42,0);        // hat band
   // Eyes at local z=+0.28 → after rotation.y=PI → world z faces -Z (pond)
   for(const ex of[-0.14,0.14]) addPart(0.08,0.08,0.06,0x1a1010,ex,2.04,0.28);
-  // Legs with slight dangle (seated on dock edge)
-  for(const lx of[-0.2,0.2]){
-    addPart(0.21,0.58,0.21,0x28283a,lx,0.82,0);
-    addPart(0.22,0.18,0.32,0x1a1208,lx,0.5,0.18);
-  }
+  // Legs are rigged as separate pivot groups so they can swing during movement.
+  const leftLegRoot=new THREE.Group(); leftLegRoot.position.set(-0.2,0.82,0); leftLegRoot.name="leftLegRoot"; char.add(leftLegRoot);
+  addPart(0.21,0.58,0.21,0x28283a,0,0.24,0,0,0,0,leftLegRoot);
+  addPart(0.22,0.18,0.32,0x1a1208,0,-0.25,0.12,0,0,0,leftLegRoot);
+  const rightLegRoot=new THREE.Group(); rightLegRoot.position.set(0.2,0.82,0); rightLegRoot.name="rightLegRoot"; char.add(rightLegRoot);
+  addPart(0.21,0.58,0.21,0x28283a,0,0.24,0,0,0,0,rightLegRoot);
+  addPart(0.22,0.18,0.32,0x1a1208,0,-0.25,0.12,0,0,0,rightLegRoot);
   // Arms
   addPart(0.22,0.6,0.22,0x3a5878,0.5,1.62,0,0.18,0,-0.32);
   addPart(0.22,0.5,0.22,0x3a5878,-0.5,1.42,0);
@@ -763,17 +751,23 @@ function buildScene(container:HTMLDivElement) {
 
   // Lantern (dock entrance, on land)
   const lanternG=new THREE.Group();
-  ([
-    [new THREE.CylinderGeometry(0.11,0.14,0.1,8),fm(0x8a6028),[0,0,0]],
-    [new THREE.CylinderGeometry(0.09,0.11,0.32,8),fm(0xb08828),[0,0.21,0]],
-    [new THREE.CylinderGeometry(0.065,0.09,0.26,8),new THREE.MeshPhongMaterial({color:0xffd060,transparent:true,opacity:0.55,emissive:new THREE.Color(0xffaa20),emissiveIntensity:0.5}),[0,0.22,0]],
-    [new THREE.ConeGeometry(0.09,0.13,8),fm(0x8a6028),[0,0.44,0]],
-  ] as [any,any,[number,number,number]][]).forEach(([geo,mat,pos])=>{
-    const m=new THREE.Mesh(geo,mat); m.position.set(...pos); lanternG.add(m);
-  });
+  const lanternBase=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.16,0.08,6),fm(0x6f4520));
+  lanternBase.position.set(0,0.04,0); lanternBase.castShadow=true; lanternG.add(lanternBase);
+  const lanternBody=new THREE.Mesh(new THREE.BoxGeometry(0.28,0.34,0.28),fm(0xb36b1e));
+  lanternBody.position.set(0,0.24,0); lanternBody.castShadow=true; lanternG.add(lanternBody);
+  const lanternTop=new THREE.Mesh(new THREE.BoxGeometry(0.34,0.08,0.34),fm(0x7a4a1a));
+  lanternTop.position.set(0,0.42,0); lanternTop.castShadow=true; lanternG.add(lanternTop);
+  const lanternGlass=new THREE.Mesh(new THREE.BoxGeometry(0.21,0.2,0.06),new THREE.MeshPhongMaterial({color:0xfff0b8,transparent:true,opacity:0.48,emissive:new THREE.Color(0x552200),emissiveIntensity:0.35}));
+  lanternGlass.position.set(0,0.24,0.16); lanternG.add(lanternGlass);
+  const lanternHandle=new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.018,0.24,6),fm(0x6f4520));
+  lanternHandle.rotation.z=Math.PI/2.2; lanternHandle.position.set(0.2,0.24,0); lanternG.add(lanternHandle);
+  const lanternHook=new THREE.Mesh(new THREE.CylinderGeometry(0.012,0.014,0.18,6),fm(0x6f4520));
+  lanternHook.position.set(0,0.5,0); lanternHook.rotation.z=Math.PI/2; lanternG.add(lanternHook);
+  const lanternFlame=new THREE.Mesh(new THREE.ConeGeometry(0.06,0.12,6),new THREE.MeshBasicMaterial({color:0xffde70}));
+  lanternFlame.position.set(0,0.23,0.08); lanternFlame.rotation.x=Math.PI/2; lanternG.add(lanternFlame);
   const lanternLight=new THREE.PointLight(0xff8820,3.5,7);
-  lanternLight.position.set(0,0.35,0); lanternG.add(lanternLight);
-  lanternG.position.set(1.6,0.32,0.7); scene.add(lanternG);
+  lanternLight.position.set(0,0.24,0); lanternG.add(lanternLight);
+  lanternG.position.set(1.6,0,0.7); scene.add(lanternG);
 
   // Cooler
   const coolerG=new THREE.Group();
@@ -789,6 +783,28 @@ function buildScene(container:HTMLDivElement) {
   sPost.position.y=0.95; signG.add(sPost);
   const sBoard=new THREE.Mesh(new THREE.BoxGeometry(1.0,0.42,0.06),fm(0xb08050));
   sBoard.position.set(0.25,1.65,0); sBoard.rotation.y=0.2; signG.add(sBoard);
+  const signCanvas=document.createElement("canvas");
+  signCanvas.width=512; signCanvas.height=256;
+  const signCtx=signCanvas.getContext("2d");
+  if(signCtx){
+    signCtx.fillStyle="#1b1208";
+    signCtx.fillRect(0,0,512,256);
+    signCtx.strokeStyle="#a4783d";
+    signCtx.lineWidth=8;
+    signCtx.strokeRect(20,20,472,216);
+    signCtx.fillStyle="#f7e6b0";
+    signCtx.font="bold 56px 'Press Start 2P', monospace";
+    signCtx.textAlign="center";
+    signCtx.textBaseline="middle";
+    signCtx.fillText("FILM 'N FIN",256,128);
+  }
+  const signTexture=new THREE.CanvasTexture(signCanvas);
+  signTexture.needsUpdate=true;
+  const signText=new THREE.Mesh(
+    new THREE.PlaneGeometry(0.82,0.24),
+    new THREE.MeshBasicMaterial({map:signTexture, transparent:true, depthWrite:false})
+  );
+  signText.position.set(0.22,1.66,0.031); signText.rotation.y=0.2; signText.renderOrder=10; signG.add(signText);
   signG.position.set(3.2,0.06,3.4); scene.add(signG);
 
   // ── Environmental details ─────────────────────────────────
@@ -1031,6 +1047,8 @@ export default function App() {
   const fpLookYawRef=useRef(0);
   const fpLookPitchRef=useRef(0);
   const fpLookActiveRef=useRef(false);
+  const fpRightDragActiveRef=useRef(false);
+  const fpPointerLockedRef=useRef(false);
   const moveTargetActiveRef=useRef(false);
   const moveKeysRef=useRef({forward:false,back:false,left:false,right:false});
   const sprintRef=useRef(false);
@@ -1061,6 +1079,7 @@ export default function App() {
   const [hudVisible,setHudVisible]=useState(true);
   const [settingsTab,setSettingsTab]=useState<"audio"|"graphics"|"gameplay"|"controls"|"more">("audio");
   const [showTitleScreen,setShowTitleScreen]=useState(true);
+  const [showResetConfirm,setShowResetConfirm]=useState(false);
   const [fishCoins,setFishCoins]=useState(0);
   const [ownedItems,setOwnedItems]=useState<Set<string>>(new Set());
   const [settings,setSettings]=useState({
@@ -1170,6 +1189,14 @@ export default function App() {
     return result;
   },[]);
 
+  const applyFpLookDelta=useCallback((deltaX:number,deltaY:number)=>{
+    const yawDelta=settings.invertLook ? -deltaX : deltaX;
+    const pitchDelta=settings.invertLook ? -deltaY : deltaY;
+    fpLookYawRef.current += yawDelta * 0.0035 * settings.cameraSensitivity * 2;
+    fpLookPitchRef.current += pitchDelta * -0.0028 * settings.cameraSensitivity * 2;
+    fpLookPitchRef.current=Math.max(-0.5,Math.min(0.65,fpLookPitchRef.current));
+  },[settings.invertLook,settings.cameraSensitivity]);
+
   // ── Main gameplay update loop ────────────────────────────────────────
   // This runs every frame and advances the fishing state. It manages movement,
   // particles, bobber activity, bite timing, reeling, and the transitions between
@@ -1180,7 +1207,8 @@ export default function App() {
     gs.flashAlpha=Math.max(0,gs.flashAlpha-dt*2.5);
     gs.shakeAmt*=0.78;
 
-    if(gs.phase==="idle"){
+    const canMove=gs.phase==="idle"||gs.phase==="charging"||gs.phase==="casting"||gs.phase==="fishing"||gs.phase==="bite";
+    if(canMove){
       const keys=moveKeysRef.current;
       const target=charTargetRef.current;
       const sc=threeRef.current;
@@ -1333,9 +1361,9 @@ export default function App() {
 
     setFlashUI(gs.flashAlpha);
     setFloatTextsUI([...gs.floatTexts]);
-    if(gs.phase==="bite"&&settings.bobberIndicator) setBiteScreenPos(project3D(new THREE.Vector3(bobberPos.current.x,1.6,bobberPos.current.z)));
+    if(!firstPersonMode&&gs.phase==="bite"&&settings.bobberIndicator) setBiteScreenPos(project3D(new THREE.Vector3(bobberPos.current.x,1.6,bobberPos.current.z)));
     else setBiteScreenPos(null);
-  },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength]);
+  },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength,firstPersonMode]);
 
   // ── render3D ─────────────────────────────────────────────
   const render3D=useCallback(()=>{
@@ -1364,6 +1392,18 @@ export default function App() {
       }
     }
     charGroup.rotation.y=charFacingYawRef.current;
+
+    const walkSpeed=Math.hypot(moveVelRef.current.x,moveVelRef.current.z);
+    const isWalking=walkSpeed>0.18;
+    const walkPhase=t*8.4;
+    const leftLegRoot=charGroup.getObjectByName("leftLegRoot") as THREE.Group|undefined;
+    const rightLegRoot=charGroup.getObjectByName("rightLegRoot") as THREE.Group|undefined;
+    if(leftLegRoot&&rightLegRoot){
+      const leftSwing=Math.sin(walkPhase)*0.72;
+      const rightSwing=Math.sin(walkPhase+Math.PI)*0.72;
+      leftLegRoot.rotation.z=THREE.MathUtils.damp(leftLegRoot.rotation.z,isWalking?-leftSwing:0,0.18,1/60);
+      rightLegRoot.rotation.z=THREE.MathUtils.damp(rightLegRoot.rotation.z,isWalking?-rightSwing:0,0.18,1/60);
+    }
 
     // ── Day/Night cycle (1200s = 20 min full cycle, starts at night) ──
     const dnt=(dayTimeRef.current+gs.time/1200)%1;
@@ -1537,10 +1577,29 @@ export default function App() {
       const target = e.currentTarget as HTMLElement;
       if (target.setPointerCapture) target.setPointerCapture(e.pointerId);
     }
-    if(e.button===2 && firstPersonMode){
+    if(firstPersonMode && e.button===2){
       e.preventDefault();
+      fpRightDragActiveRef.current=true;
       fpLookActiveRef.current=true;
       return;
+    }
+    if(firstPersonMode && e.button===0){
+      const canvas=threeRef.current?.renderer.domElement;
+      const overlayActive=showTitleScreen || journalOpen || showStore || showSettings || uiPhase==="reeling" || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
+      if(overlayActive){
+        fpLookActiveRef.current=false;
+        fpRightDragActiveRef.current=false;
+        if(canvas){ canvas.style.cursor=""; }
+        document.body.style.cursor="";
+        return;
+      }
+      if(canvas && document.pointerLockElement !== canvas){
+        canvas.requestPointerLock?.();
+      }
+      fpLookActiveRef.current=true;
+      const shouldHideCursor=firstPersonMode && fpLookActiveRef.current;
+      if(canvas){ canvas.style.cursor=shouldHideCursor?"none":""; }
+      document.body.style.cursor=shouldHideCursor?"none":"";
     }
     if(e.button!==0) return;
     initAudio();
@@ -1595,26 +1654,26 @@ export default function App() {
       reelMeterVisRef.current=0.5; reelTargetVisRef.current=gs.reelTarget;
       audioRef.current?.playReel(); setUiPhase("reeling"); setBiteScreenPos(null);
     }
-  },[initAudio,getRayHit,ownedItems]);
+  },[initAudio,getRayHit,ownedItems,firstPersonMode,showTitleScreen,journalOpen,showStore,showSettings,uiPhase]);
 
   const handlePointerMove=useCallback((e:React.PointerEvent)=>{
     const gs=gsRef.current;
-    if(firstPersonMode && fpLookActiveRef.current){
-      const yawDelta=settings.invertLook ? -e.movementX : e.movementX;
-      const pitchDelta=settings.invertLook ? -e.movementY : e.movementY;
-      fpLookYawRef.current += yawDelta * 0.0035 * settings.cameraSensitivity * 2;
-      fpLookPitchRef.current += pitchDelta * -0.0028 * settings.cameraSensitivity * 2;
-      fpLookPitchRef.current=Math.max(-0.5,Math.min(0.65,fpLookPitchRef.current));
+    if(firstPersonMode && fpLookActiveRef.current && !fpPointerLockedRef.current){
+      applyFpLookDelta(e.movementX,e.movementY);
     }
     if(gs.phase==="charging"){ const hit=getRayHit(e); if(hit){ castTarget.current.copy(hit); scaledCastTarget.current.copy(getScaledTarget()); } }
-  },[firstPersonMode,settings.invertLook,settings.cameraSensitivity,getRayHit,getScaledTarget]);
+  },[firstPersonMode,applyFpLookDelta,getRayHit,getScaledTarget]);
 
   const handlePointerUp=useCallback((e:React.PointerEvent)=>{
     if(e.button===2 && firstPersonMode){
-      fpLookActiveRef.current=false;
+      fpRightDragActiveRef.current=false;
+      fpLookActiveRef.current=fpPointerLockedRef.current;
       return;
     }
     if(e.button!==0 && e.button!==undefined) return;
+    if(!fpPointerLockedRef.current){
+      fpLookActiveRef.current=false;
+    }
     const gs=gsRef.current; gs.mouseDown=false;
     if(gs.phase==="charging"){
       if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
@@ -1625,6 +1684,22 @@ export default function App() {
   },[firstPersonMode,getScaledTarget]);
 
   useEffect(()=>{
+    const syncFirstPersonCursor=()=>{
+      const canvas=threeRef.current?.renderer.domElement;
+      const shouldHideCursor=firstPersonMode && (fpPointerLockedRef.current || fpLookActiveRef.current || fpRightDragActiveRef.current);
+      if(canvas){ canvas.style.cursor=shouldHideCursor?"none":""; }
+      document.body.style.cursor=shouldHideCursor?"none":"";
+    };
+    const onPointerLockChange=()=>{
+      const canvas=threeRef.current?.renderer.domElement;
+      fpPointerLockedRef.current=document.pointerLockElement===canvas;
+      fpLookActiveRef.current=fpPointerLockedRef.current || fpRightDragActiveRef.current;
+      syncFirstPersonCursor();
+    };
+    const onMouseMove=(e:MouseEvent)=>{
+      if(!firstPersonMode || !fpPointerLockedRef.current || !fpLookActiveRef.current) return;
+      applyFpLookDelta(e.movementX,e.movementY);
+    };
     const onWindowPointerUp=(e:PointerEvent)=>{
       if(e.button!==0) return;
       const gs=gsRef.current;
@@ -1637,45 +1712,92 @@ export default function App() {
         audioRef.current?.playCast(); setUiPhase("casting");
       }
     };
+    document.addEventListener("mousemove",onMouseMove);
+    document.addEventListener("pointerlockchange",onPointerLockChange);
+    document.addEventListener("pointerlockerror",onPointerLockChange);
+    window.addEventListener("pointerup",onWindowPointerUp);
+    return ()=>{
+      document.removeEventListener("mousemove",onMouseMove);
+      document.removeEventListener("pointerlockchange",onPointerLockChange);
+      document.removeEventListener("pointerlockerror",onPointerLockChange);
+      window.removeEventListener("pointerup",onWindowPointerUp);
+      const canvas=threeRef.current?.renderer.domElement;
+      if(canvas){ canvas.style.cursor=""; }
+      document.body.style.cursor="";
+      if(document.pointerLockElement===canvas){ document.exitPointerLock?.(); }
+    };
+  },[applyFpLookDelta,firstPersonMode,getScaledTarget]);
+
+  useEffect(()=>{
     const onWindowKeyDown=(e:KeyboardEvent)=>{
       const gs=gsRef.current;
       if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement) return;
       if(e.key==="j"||e.key==="J"){ setJournalOpen(open=>!open); return; }
       if(e.key==="b"||e.key==="B"){ setShowStore(open=>!open); return; }
-      if(e.key==="Escape"){ setShowSettings(false); setShowStore(false); setShowSleepMenu(false); return; }
+      if(e.key==="Escape"){ 
+        if(showSettings || showStore || showSleepMenu || journalOpen){
+          setShowSettings(false); setShowStore(false); setShowSleepMenu(false); setJournalOpen(false);
+        } else {
+          initAudio(); setShowSettings(true);
+        }
+        return; 
+      }
       if(e.key==="h"||e.key==="H"){ setHudVisible(visible=>!visible); return; }
       if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fin-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
       if(e.key==="Shift"){ sprintRef.current=true; return; }
       if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); initAudio(); gs.mouseDown=true; const centerTarget=new THREE.Vector3(0,0,-5); castTarget.current.copy(centerTarget); scaledCastTarget.current.copy(centerTarget); gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time; setUiPhase("charging"); return; }
-      if(gs.phase!=="idle") return;
-      if(e.key==="w"||e.key==="W") moveKeysRef.current.forward=true;
-      if(e.key==="s"||e.key==="S") moveKeysRef.current.back=true;
-      if(e.key==="a"||e.key==="A") moveKeysRef.current.left=true;
-      if(e.key==="d"||e.key==="D") moveKeysRef.current.right=true;
+      const canMoveInput=gs.phase==="idle"||gs.phase==="charging"||gs.phase==="casting"||gs.phase==="fishing"||gs.phase==="bite";
+      if(!canMoveInput) return;
+      if(e.key==="w"||e.key==="W"||e.code==="KeyW") moveKeysRef.current.forward=true;
+      if(e.key==="s"||e.key==="S"||e.code==="KeyS") moveKeysRef.current.back=true;
+      if(e.key==="a"||e.key==="A"||e.code==="KeyA") moveKeysRef.current.left=true;
+      if(e.key==="d"||e.key==="D"||e.code==="KeyD") moveKeysRef.current.right=true;
     };
     const onWindowKeyUp=(e:KeyboardEvent)=>{
       if(e.key==="Shift"){ sprintRef.current=false; return; }
       if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); const gs=gsRef.current; gs.mouseDown=false; if(gs.chargeLevel>=0.05){ scaledCastTarget.current.copy(getScaledTarget()); gs.phase="casting"; gs.castAnimT=0; audioRef.current?.playCast(); setUiPhase("casting"); } return; }
-      if(e.key==="w"||e.key==="W") moveKeysRef.current.forward=false;
-      if(e.key==="s"||e.key==="S") moveKeysRef.current.back=false;
-      if(e.key==="a"||e.key==="A") moveKeysRef.current.left=false;
-      if(e.key==="d"||e.key==="D") moveKeysRef.current.right=false;
+      if(e.key==="w"||e.key==="W"||e.code==="KeyW") moveKeysRef.current.forward=false;
+      if(e.key==="s"||e.key==="S"||e.code==="KeyS") moveKeysRef.current.back=false;
+      if(e.key==="a"||e.key==="A"||e.code==="KeyA") moveKeysRef.current.left=false;
+      if(e.key==="d"||e.key==="D"||e.code==="KeyD") moveKeysRef.current.right=false;
     };
-    window.addEventListener("pointerup", onWindowPointerUp);
     window.addEventListener("keydown", onWindowKeyDown);
     window.addEventListener("keyup", onWindowKeyUp);
     return ()=>{
-      window.removeEventListener("pointerup", onWindowPointerUp);
       window.removeEventListener("keydown", onWindowKeyDown);
       window.removeEventListener("keyup", onWindowKeyUp);
     };
-  },[getScaledTarget]);
+  },[initAudio,getScaledTarget,showSettings,showStore,showSleepMenu,journalOpen]);
+
+  // Exit pointer lock and restore the cursor when overlays or title UI are active
+  useEffect(()=>{
+    const canvas=threeRef.current?.renderer.domElement;
+    const shouldExitPointerLock=showTitleScreen || journalOpen || showStore || showSettings || uiPhase==="reeling" || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
+    if(shouldExitPointerLock){
+      fpPointerLockedRef.current=false;
+      fpLookActiveRef.current=false;
+      fpRightDragActiveRef.current=false;
+      if(canvas){ canvas.style.cursor=""; }
+      document.body.style.cursor="";
+      if(document.pointerLockElement===canvas){ document.exitPointerLock?.(); }
+    }
+  },[showTitleScreen,journalOpen,showStore,showSettings,uiPhase]);
 
   const handleSnap=useCallback(()=>{
-    const gs=gsRef.current; if(gs.phase!=="caught") return;
+    const gs=gsRef.current; if(gs.phase !== "caught") return;
     gs.phase="snapping"; gs.snapTriggered=false; gs.flashAlpha=0; gs.shakeAmt=20;
     audioRef.current?.playShutter(); setUiPhase("snapping");
   },[]);
+
+  const handleRelease=useCallback(()=>{
+    const gs=gsRef.current;
+    if(gs.phase !== "caught") return;
+    gs.phase="idle"; gs.currentCreature=null; gs.currentSizeCm=0; gs.bobberLanded=false;
+    gs.reelMeter=0.5; gs.reelTarget=0.5; gs.reelTargetSize=0.22; gs.reelHoldTime=0;
+    setViewCreature(null); setViewSize(0); setUiPhase("idle");
+    addFloatText(CHAR_POS.x,CHAR_POS.y+3.0,CHAR_POS.z,"Released","#8fd2ff");
+    audioRef.current?.playMiss();
+  },[addFloatText]);
 
   const handlePhotoDone=useCallback(()=>{
     if(!photoData) return;
@@ -1758,8 +1880,22 @@ export default function App() {
           <TitleScreenBridge
             onStart={() => { setShowTitleScreen(false); initAudio(); }}
             onOptions={() => { setShowTitleScreen(false); setSettingsTab("audio"); setShowSettings(true); }}
-            onResetProgress={() => { window.localStorage.removeItem(SAVE_KEY); window.location.reload(); }}
+            onResetProgress={() => { setShowResetConfirm(true); }}
           />
+        </div>
+      )}
+
+      {/* Reset confirmation dialog */}
+      {showResetConfirm&&(
+        <div className="sp-overlay" style={{zIndex:70}}>
+          <div className="sp-confirm-dialog">
+            <div className="sp-confirm-title">Reset All Progress?</div>
+            <div className="sp-confirm-message">This will permanently delete all your photos, coins, and settings. This cannot be undone.</div>
+            <div className="sp-confirm-actions">
+              <button className="sp-confirm-btn sp-confirm-btn-cancel" onClick={()=>setShowResetConfirm(false)}>Cancel</button>
+              <button className="sp-confirm-btn sp-confirm-btn-danger" onClick={()=>{ window.localStorage.removeItem(SAVE_KEY); window.location.reload(); }}>Reset</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -2118,7 +2254,7 @@ export default function App() {
                       <span className="sp-settings-action-icon">⌂</span>
                       <span className="sp-settings-action-copy">
                         <strong>Return to Main Menu</strong>
-                        <small>Leave the pond and return to Film N Fin</small>
+                        <small>Leave the pond and return to Film 'n Fin</small>
                       </span>
                     </button>
                   </div>
@@ -2189,7 +2325,10 @@ export default function App() {
                 <div className="sp-vf-rarity" style={{color:RC[viewCreature.rarity]}}>{RL[viewCreature.rarity]}</div>
                 <div className="sp-vf-tag" style={{color:RC[viewCreature.rarity]}}>{viewCreature.name.toUpperCase()}</div>
               </div>
-              <button className="sp-snap-btn" onClick={e=>{e.stopPropagation();handleSnap();}}>📷 SNAP</button>
+              <div className="sp-vf-actions">
+                <button className="sp-snap-btn" onClick={e=>{e.stopPropagation();handleSnap();}}>📷 SNAP</button>
+                <button className="sp-release-btn" onClick={e=>{e.stopPropagation();handleRelease();}}>↺ RELEASE</button>
+              </div>
               <div className="sp-vf-meta">{viewSize} cm</div>
             </div>
           </div>
@@ -2206,8 +2345,9 @@ export default function App() {
       {/* ── JOURNAL ─────────────────────────────────────────── */}
       <div className={`sp-journal ${journalOpen?"sp-journal-open":""}`}>
         <div className="sp-journal-header">
-          <div className="sp-jh-title">Film N Fin</div>
-          <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches</div>
+          <div className="sp-jh-title">Film 'n Fin</div>
+          <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches &nbsp;·&nbsp; 🪙 {fishCoins} coins</div>
+          <button className="sp-store-btn sp-journal-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
         </div>
         <div className="sp-journal-tabs">
           <button className={`sp-tab ${activePage===0?"sp-tab-active":""}`} onClick={()=>setActivePage(0)}>Collection</button>
@@ -2277,10 +2417,9 @@ export default function App() {
 
           <button className={`sp-settings-toggle ${journalOpen?"sp-settings-toggle-journal-open":""}`} onClick={()=>{ initAudio(); setShowSettings(true); }} title="Settings">⚙</button>
 
-          {/* Coin + store buttons */}
+          {/* Coin display */}
           <div className="sp-coin-hud sp-hud-box" onPointerDown={e=>e.stopPropagation()}>
             <span className="sp-coin-val">🪙 {fishCoins}</span>
-            <button className="sp-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
           </div>
 
           <div className="sp-compass sp-hud-box" aria-label="Compass" style={{transform:`scale(${settings.compassScale})`,transformOrigin:"top right"}}>
@@ -2297,14 +2436,13 @@ export default function App() {
             </div>
           </div>
 
-          {/* Catch counter */}
-          {photos.length>0&&<div className="sp-counter sp-hud-box">🐟 {photos.length}</div>}
+
 
           {/* Idle hint */}
           {uiPhase=="idle"&&settings.tutorialHints&&<div className="sp-hint">Hold + aim at the water &nbsp;·&nbsp; Release to cast &nbsp;·&nbsp; Right-drag to rotate camera</div>}
 
           {/* Watermark */}
-          <div className="sp-watermark">FILM N FIN</div>
+          <div className="sp-watermark">FILM 'N FIN</div>
         </>
       )}
 
@@ -2393,7 +2531,15 @@ export default function App() {
         /* ── Viewfinder / camera ─────────────────────────────── */
         .sp-overlay{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,4,10,0.92); z-index:50; }
         .sp-dev-bg{ background:rgba(2,4,10,0.97); }
-        .sp-vf-wrap{ position:fixed; top:14px; right:14px; z-index:57; animation:vfPop 0.4s cubic-bezier(0.34,1.56,0.64,1) both; }
+        .sp-confirm-dialog{ background:#2a1608; border:3px solid #c87828; border-radius:4px; padding:24px; max-width:320px; text-align:center; box-shadow:0 12px 50px rgba(0,0,0,0.95); }
+        .sp-confirm-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0d080; margin-bottom:12px; letter-spacing:1px; }
+        .sp-confirm-message{ font-family:'VT323',monospace; font-size:13px; color:#c9a880; margin-bottom:20px; line-height:1.5; }
+        .sp-confirm-actions{ display:flex; gap:8px; justify-content:center; }
+        .sp-confirm-btn{ padding:8px 14px; background:#3d2010; border:2px solid #c87828; border-radius:2px; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:9px; cursor:pointer; letter-spacing:0.5px; transition:transform 0.1s,background 0.1s; pointer-events:all; }
+        .sp-confirm-btn:hover{ background:#4e2c18; transform:scale(1.04); }
+        .sp-confirm-btn-danger{ border-color:#c85030; }
+        .sp-confirm-btn-danger:hover{ background:#5a2c18; }
+        .sp-vf-wrap{ position:relative; z-index:57; display:flex; align-items:center; justify-content:center; animation:vfPop 0.4s cubic-bezier(0.34,1.56,0.64,1) both; }
         @keyframes vfPop{ from{transform:scale(0.7);opacity:0} to{transform:scale(1);opacity:1} }
         .sp-vf-camera-body{ position:relative; background:#2a1608; border-radius:4px; padding:8px; border:3px solid #c87828; box-shadow:0 12px 50px rgba(0,0,0,0.95); }
         .sp-vf{ position:relative; width:248px; height:248px; border:2px solid #e8a030; border-radius:2px; overflow:hidden; }
@@ -2406,9 +2552,11 @@ export default function App() {
         .sp-ch-v{ position:absolute; left:50%; top:0; bottom:0; width:1px; background:rgba(232,160,48,0.3); transform:translateX(-50%); }
         .sp-vf-rarity{ position:absolute; top:6px; left:6px; font-family:'Press Start 2P',monospace; font-size:7px; background:#2a1608; border:2px solid #c87828; padding:3px 7px; border-radius:2px; color:#f0e0c0; }
         .sp-vf-tag{ position:absolute; bottom:6px; left:6px; right:6px; background:#2a1608; border:2px solid #c87828; border-radius:2px; padding:5px 8px; font-family:'Press Start 2P',monospace; font-size:7px; text-align:center; color:#f0e0c0; }
-        .sp-snap-btn{ display:block; margin:12px auto 0; padding:11px 36px; background:#3d2010; border:3px solid #e8a030; border-radius:4px; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:9px; cursor:pointer; letter-spacing:1px; transition:transform 0.1s,background 0.1s; pointer-events:all; }
-        .sp-snap-btn:hover{ background:#4e2c18; transform:scale(1.04); }
-        .sp-snap-btn:active{ transform:scale(0.96); }
+        .sp-vf-actions{ display:flex; justify-content:center; gap:8px; margin-top:12px; }
+        .sp-snap-btn, .sp-release-btn{ display:block; padding:10px 14px; background:#3d2010; border:3px solid #e8a030; border-radius:4px; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:9px; cursor:pointer; letter-spacing:1px; transition:transform 0.1s,background 0.1s; pointer-events:all; }
+        .sp-snap-btn:hover, .sp-release-btn:hover{ background:#4e2c18; transform:scale(1.04); }
+        .sp-snap-btn:active, .sp-release-btn:active{ transform:scale(0.96); }
+        .sp-release-btn{ border-color:#4a6a28; color:#cfe8a8; }
         .sp-vf-meta{ text-align:center; margin-top:8px; font-family:'Caveat',cursive; font-size:16px; color:#907060; }
 
         /* ── Polaroid ─────────────────────────────────────────── */
@@ -2432,7 +2580,9 @@ export default function App() {
         .sp-journal::-webkit-scrollbar-thumb{ background:#6a3810; border-radius:2px; }
         .sp-journal-header{ padding:20px 18px 14px; border-bottom:3px solid #c87828; text-align:center; background:#1a0c04; }
         .sp-jh-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0e0c0; margin-bottom:6px; line-height:1.8; }
-        .sp-jh-sub{ font-family:'VT323',monospace; font-size:17px; color:#c8a77f; }
+        .sp-jh-sub{ font-family:'VT323',monospace; font-size:17px; color:#c8a77f; margin-bottom:10px; }
+        .sp-journal-store-btn{ display:block; margin:0 auto; font-family:'Press Start 2P',monospace; font-size:8px; padding:6px 10px; background:#3d2010; border:2px solid #c87828; border-radius:3px; color:#f0e0c0; cursor:pointer; transition:all 0.1s; }
+        .sp-journal-store-btn:hover{ background:#4e2c18; border-color:#e8a030; }
         .sp-journal-tabs{ display:flex; padding:0; gap:0; background:#1a0c04; border-bottom:3px solid #c87828; }
         .sp-tab{ flex:1; padding:10px 0; border:none; border-right:2px solid #6a3810; background:#1a0c04; color:#c8a77f; font-family:'VT323',monospace; font-size:18px; cursor:pointer; transition:all 0.15s; }
         .sp-tab:last-child{ border-right:none; }

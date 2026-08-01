@@ -1,0 +1,2587 @@
+import { useEffect, useRef, useState, useCallback } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import TitleScreenBridge from "./TitleScreenBridge";
+
+// ══════════════════════════════════════════════════════════════
+// TYPES
+// ══════════════════════════════════════════════════════════════
+
+type Phase = "idle"|"charging"|"casting"|"fishing"|"bite"|"reeling"|"caught"|"snapping"|"developing";
+type Rarity = "common"|"rare"|"legendary";
+
+interface Creature { id:string; name:string; rarity:Rarity; flavor:string; weight:number }
+interface P3 { x:number; y:number; z:number; vx:number; vy:number; vz:number; life:number; maxLife:number; r:number; g:number; b:number; sz:number; type:string }
+interface FT { wx:number; wy:number; wz:number; vy:number; text:string; color:string; life:number; maxLife:number; scale:number; sx:number; sy:number }
+
+interface GS {
+  phase:Phase; time:number;
+  chargeLevel:number; chargeStartTime:number; castAnimT:number; bobberLanded:boolean;
+  biteTimer:number; biteDelay:number; biteWindow:number;
+  reelMeter:number; reelTarget:number; reelTargetSize:number; reelHoldTime:number;
+  currentCreature:Creature|null; currentSizeCm:number; creatureT:number;
+  flashAlpha:number; shakeAmt:number; snapTriggered:boolean;
+  particles:P3[]; floatTexts:FT[];
+  mouseDown:boolean;
+}
+
+// ══════════════════════════════════════════════════════════════
+// CATALOG
+// ══════════════════════════════════════════════════════════════
+
+const CREATURES:Creature[] = [
+  { id:"soggy_frog",    name:"Soggy Frog",    rarity:"common",    flavor:"Found tangled in pondweed. Seems unbothered.",               weight:0.30 },
+  { id:"sunset_guppy",  name:"Sunset Guppy",  rarity:"common",    flavor:"Scales shimmer like a tiny setting sun.",                   weight:0.28 },
+  { id:"derpy_axolotl", name:"Derpy Axolotl", rarity:"rare",      flavor:"Perpetually surprised. Perpetually adorable.",              weight:0.18 },
+  { id:"mossy_turtle",  name:"Mossy Turtle",  rarity:"rare",      flavor:"An entire ecosystem on its back. Respectable.",             weight:0.14 },
+  { id:"cosmic_koi",    name:"Cosmic Koi",    rarity:"legendary", flavor:"Swims between the stars. Or maybe just the lily pads.",      weight:0.06 },
+  { id:"glitchy_duck",  name:"Glitchy Duck",  rarity:"legendary", flavor:"ERROR: CUTE DETECTED. RENDERING ANYWAY.",                  weight:0.04 },
+];
+const RC:Record<Rarity,string> = { common:"#7ec88a", rare:"#5ab4e0", legendary:"#c880f0" };
+const RL:Record<Rarity,string> = { common:"Common", rare:"★ Rare", legendary:"✦ LEGENDARY" };
+function pickCreature(rareboost=false,legendBoost=false):Creature {
+  const pool=CREATURES.map(c=>({...c,weight:c.weight*(
+    c.rarity==="legendary"?(legendBoost?3:rareboost?1.5:1):
+    c.rarity==="rare"?(rareboost?2:1):1
+  )}));
+  const total=pool.reduce((s,c)=>s+c.weight,0);
+  let r=Math.random()*total;
+  for(const c of pool){ r-=c.weight; if(r<=0) return c; }
+  return CREATURES[0];
+}
+
+// ══════════════════════════════════════════════════════════════
+// STORE
+// ══════════════════════════════════════════════════════════════
+
+interface ShopItem { id:string; name:string; desc:string; icon:string; cost:number; owned?:boolean; }
+const FISH_VALUE:Record<Rarity,number>={common:5,rare:20,legendary:75};
+const SHOP_ITEMS:ShopItem[]=[
+  {id:"lucky_lure",   name:"Lucky Lure",   icon:"🎣", cost:15,  desc:"Increases rare fish odds."},
+  {id:"comfy_chair",  name:"Comfy Chair",  icon:"🪑", cost:30,  desc:"Bite window lasts 50% longer."},
+  {id:"bigger_net",   name:"Bigger Net",   icon:"🥅", cost:50,  desc:"Reel zone is slightly wider."},
+  {id:"night_lamp",   name:"Night Lamp",   icon:"🏮", cost:40,  desc:"Brighter campfire at night."},
+  {id:"ancient_rod",  name:"Ancient Rod",  icon:"⚱️", cost:100, desc:"Legendary fish appear more often."},
+  {id:"cozy_blanket", name:"Cozy Blanket", icon:"🧣", cost:20,  desc:"Nothing. Just cozy."},
+];
+
+// ══════════════════════════════════════════════════════════════
+// AUDIO ENGINE
+// ══════════════════════════════════════════════════════════════
+
+function mkAudio() {
+  let actx:AudioContext|null=null;
+  let masterGain:GainNode|null=null;
+  let sfxGain:GainNode|null=null;
+  let ambienceGain:GainNode|null=null;
+  let musicGain:GainNode|null=null;
+  let volumes={master:0.72,music:0.6,sfx:0.78,ambience:0.34};
+  let waterSounds=true;
+  const cx=()=>{
+    if(!actx){
+      actx=new (window.AudioContext||(window as any).webkitAudioContext)();
+      masterGain=actx.createGain(); sfxGain=actx.createGain(); ambienceGain=actx.createGain(); musicGain=actx.createGain();
+      masterGain.connect(actx.destination); sfxGain.connect(masterGain); ambienceGain.connect(masterGain); musicGain.connect(masterGain);
+      setVolumes(volumes);
+    }
+    return actx;
+  };
+  const setVolumes=(next:Partial<typeof volumes>)=>{
+    volumes={...volumes,...next};
+    if(masterGain&&sfxGain&&ambienceGain&&musicGain){
+      masterGain.gain.value=volumes.master;
+      sfxGain.gain.value=volumes.sfx*volumes.master;
+      ambienceGain.gain.value=volumes.ambience*volumes.master;
+      musicGain.gain.value=volumes.music*volumes.master;
+    }
+  };
+  const O=(f:number,type:OscillatorType,dur:number,vol:number,fEnd?:number,dl=0)=>{
+    const c=cx(),o=c.createOscillator(),g=c.createGain();
+    o.type=type; o.frequency.setValueAtTime(f,c.currentTime+dl);
+    if(fEnd) o.frequency.exponentialRampToValueAtTime(fEnd,c.currentTime+dl+dur);
+    g.gain.setValueAtTime(vol,c.currentTime+dl); g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+dl+dur);
+    o.connect(g); g.connect(sfxGain!); o.start(c.currentTime+dl); o.stop(c.currentTime+dl+dur);
+  };
+  const N=(dur:number,freq:number,q:number,vol:number,ft:BiquadFilterType="bandpass",dl=0,destination?:GainNode|null)=>{
+    const c=cx(),sz=Math.floor(c.sampleRate*dur),buf=c.createBuffer(1,sz,c.sampleRate);
+    const d=buf.getChannelData(0); for(let i=0;i<sz;i++) d[i]=Math.random()*2-1;
+    const src=c.createBufferSource(),flt=c.createBiquadFilter(),g=c.createGain();
+    src.buffer=buf; flt.type=ft; flt.frequency.value=freq; flt.Q.value=q;
+    g.gain.setValueAtTime(vol,c.currentTime+dl); g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+dl+dur);
+    src.connect(flt); flt.connect(g); g.connect(destination??sfxGain!); src.start(c.currentTime+dl);
+  };
+  let ambRunning=false;
+  const startAmbient=()=>{
+    if(ambRunning) return; ambRunning=true;
+    const c=cx();
+    [174.6,220,261.6].forEach(f=>{
+      const o=c.createOscillator(),g=c.createGain(),fl=c.createBiquadFilter();
+      o.type="sine"; o.frequency.value=f; fl.type="lowpass"; fl.frequency.value=380;
+      g.gain.value=0.014; o.connect(fl); fl.connect(g); g.connect(musicGain!); o.start();
+    });
+    const crackle=()=>{ N(0.025,3000+Math.random()*2000,0.3,0.007,"highpass",0,ambienceGain); setTimeout(crackle,100+Math.random()*450); };
+    setTimeout(crackle,1200);
+  };
+  return {
+    startAmbient,
+    setVolumes,
+    playCast:()=>{ O(130,"sine",0.38,0.22,48); N(0.2,700,0.3,0.06,"highpass"); },
+    playSplash:()=>{ if(waterSounds){ N(0.14,2600,0.4,0.45); N(0.22,800,0.7,0.14); } },
+    playBite:()=>{ [0,0.07,0.14].forEach((dl,i)=>O(880+i*220,"sine",0.1,0.18,undefined,dl)); },
+    playShutter:()=>{ N(0.022,4000,0.2,0.7,"highpass"); O(80,"sawtooth",0.38,0.12,28,0.03); },
+    playPageTurn:()=>{ N(0.24,3500,0.5,0.13,"highpass"); },
+    playReel:()=>{ O(440,"square",0.04,0.06); },
+    playSuccess:()=>{ [440,550,660].forEach((f,i)=>O(f,"triangle",0.24,0.13,undefined,i*0.1)); },
+    playLegendary:()=>{ [523,659,784,1047].forEach((f,i)=>O(f,"sine",0.32,0.15,undefined,i*0.12)); },
+    playMiss:()=>{ O(200,"square",0.16,0.07,100); },
+    playSticker:()=>{ O(660,"sine",0.08,0.1); },
+    setWaterSounds:(enabled:boolean)=>{ waterSounds=enabled; },
+  };
+}
+
+// ══════════════════════════════════════════════════════════════
+// CREATURE 2D DRAW FNS (viewfinder canvas only)
+// ══════════════════════════════════════════════════════════════
+
+type DrawFn=(ctx:CanvasRenderingContext2D,x:number,y:number,t:number)=>void;
+
+const drawSoggyFrog:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*1.5)*3; ctx.save(); ctx.translate(x,y+b);
+  ctx.fillStyle="#5fb86e"; ctx.beginPath(); ctx.ellipse(0,5,36,30,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#a8deb0"; ctx.beginPath(); ctx.ellipse(0,14,20,16,0,0,Math.PI*2); ctx.fill();
+  for(const ex of[-17,17]){
+    ctx.fillStyle="#d8f0dc"; ctx.beginPath(); ctx.arc(ex,-20,13,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle="#1a2a1a"; ctx.beginPath(); ctx.arc(ex+2,-19,6,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex+4,-21,2.5,0,Math.PI*2); ctx.fill();
+  }
+  ctx.strokeStyle="#3d8a50"; ctx.lineWidth=2.5; ctx.lineCap="round";
+  ctx.beginPath(); ctx.arc(0,8,15,0.1,Math.PI-0.1); ctx.stroke();
+  const d=Math.sin(t*2.8)*0.5+0.5;
+  ctx.fillStyle=`rgba(80,190,230,${0.65+d*0.35})`; ctx.beginPath(); ctx.arc(14,28+d*8,4-d*1.8,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#5aaf6e";
+  ctx.beginPath(); ctx.ellipse(-30,24,14,8,-0.4,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(30,24,14,8,0.4,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+};
+const drawSunsetGuppy:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*2.2)*5,w=Math.sin(t*3.5)*0.14; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
+  const tw=Math.sin(t*4)*8; ctx.fillStyle="#e06840";
+  ctx.beginPath(); ctx.moveTo(-28,0); ctx.bezierCurveTo(-55+tw,-24,-60+tw,-10,-52,0); ctx.bezierCurveTo(-60+tw,10,-55+tw,24,-28,0); ctx.fill();
+  const bg=ctx.createLinearGradient(-28,-22,28,18);
+  bg.addColorStop(0,"#ffd878"); bg.addColorStop(0.45,"#ff9050"); bg.addColorStop(1,"#df5080");
+  ctx.fillStyle=bg; ctx.beginPath(); ctx.ellipse(0,0,33,21,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="rgba(255,170,80,0.82)"; ctx.beginPath(); ctx.moveTo(4,-20); ctx.lineTo(14,-38); ctx.lineTo(22,-20); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(22,-5,9,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#1a1a1a"; ctx.beginPath(); ctx.arc(24,-5,5,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+};
+const drawDerpyAxolotl:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*1.2)*4; ctx.save(); ctx.translate(x,y+b);
+  ctx.fillStyle="#ffaabf"; ctx.beginPath(); ctx.moveTo(-22,12); ctx.bezierCurveTo(-58,2,-65,28,-42,22); ctx.bezierCurveTo(-58,38,-30,35,-22,18); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#ffb8cc"; ctx.beginPath(); ctx.ellipse(0,6,40,26,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#ffdce8"; ctx.beginPath(); ctx.ellipse(5,12,25,16,0,0,Math.PI*2); ctx.fill();
+  for(let gi=0;gi<3;gi++){
+    const gx=-18+gi*13; ctx.strokeStyle=["#ff6090","#ff70a0","#ff80b0"][gi]; ctx.lineWidth=3.5;
+    ctx.beginPath(); ctx.moveTo(gx,-14); ctx.lineTo(gx,-40+gi*2); ctx.stroke();
+    for(let j=0;j<3;j++){
+      const gy=-20-j*7,sw=Math.sin(t*2.2+gi+j*0.7)*5; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(gx,gy); ctx.lineTo(gx+9+sw,gy-5); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(gx,gy); ctx.lineTo(gx-9-sw,gy-5); ctx.stroke();
+    }
+  }
+  for(const ex of[-14,18]){
+    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex,-8,12,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle="#2a1a2a"; ctx.beginPath(); ctx.arc(ex+(ex<0?3:-3),-7,6,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(ex+(ex<0?5:-1),-10,2.5,0,Math.PI*2); ctx.fill();
+  }
+  ctx.strokeStyle="#d06080"; ctx.lineWidth=3; ctx.lineCap="round";
+  ctx.beginPath(); ctx.arc(3,6,18,0.05,Math.PI-0.05); ctx.stroke();
+  ctx.restore();
+};
+const drawMossyTurtle:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*0.8)*2; ctx.save(); ctx.translate(x,y+b);
+  ctx.fillStyle="#4a7a4a"; ctx.beginPath(); ctx.ellipse(0,0,46,37,0,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle="#2a5a2a"; ctx.lineWidth=1.8;
+  [[0,-24],[20,-14],[20,14],[0,24],[-20,14],[-20,-14]].forEach(([sx,sy])=>{
+    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(sx,sy); ctx.stroke();
+  });
+  ctx.fillStyle="#7dba5a";
+  [[8,-26],[26,4],[-22,-16],[4,29]].forEach(([mx,my])=>{ ctx.beginPath(); ctx.arc(mx,my,5,0,Math.PI*2); ctx.fill(); });
+  ctx.fillStyle="#5aa05a"; ctx.beginPath(); ctx.ellipse(36,-4,19,14,0.25,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(44,-10,7,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#1a2a1a"; ctx.beginPath(); ctx.arc(45,-9,3.5,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+};
+const drawCosmicKoi:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*1.8)*6,w=Math.sin(t*2.8)*0.1; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
+  const aura=ctx.createRadialGradient(0,0,15,0,0,100);
+  aura.addColorStop(0,"rgba(160,80,255,0.28)"); aura.addColorStop(1,"rgba(40,0,120,0)");
+  ctx.fillStyle=aura; ctx.beginPath(); ctx.arc(0,0,100,0,Math.PI*2); ctx.fill();
+  const tw=Math.sin(t*3.2)*14; ctx.fillStyle="#7050c0";
+  ctx.beginPath(); ctx.moveTo(-28,0); ctx.bezierCurveTo(-58+tw,-26,-64+tw,-8,-56,0); ctx.bezierCurveTo(-64+tw,8,-58+tw,26,-28,0); ctx.fill();
+  const kg=ctx.createLinearGradient(-28,-24,28,24);
+  kg.addColorStop(0,"#c8a8ff"); kg.addColorStop(0.35,"#8858e8"); kg.addColorStop(1,"#ff78ff");
+  ctx.fillStyle=kg; ctx.beginPath(); ctx.ellipse(0,0,36,22,0,0,Math.PI*2); ctx.fill();
+  [[8,-9],[16,5],[-6,11],[-16,-5],[0,-15]].forEach(([sx,sy])=>{
+    const a=0.5+Math.sin(t*1.8+sx*0.5)*0.4;
+    ctx.fillStyle=`rgba(255,255,255,${a})`; ctx.beginPath(); ctx.arc(sx,sy,2.5+Math.sin(t*2.5+sx*0.4)*1.5,0,Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(25,-5,10,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#2a001a"; ctx.beginPath(); ctx.arc(26,-5,6,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+};
+const drawGlitchyDuck:DrawFn=(ctx,x,y,t)=>{
+  const b=Math.sin(t*2.1)*3,glitch=Math.sin(t*6.7)>0.62; ctx.save(); ctx.translate(x,y+b);
+  if(glitch){ ctx.save(); ctx.globalAlpha=0.45; ctx.fillStyle="rgba(255,0,80,0.6)"; ctx.save(); ctx.translate(-4,0); ctx.beginPath(); ctx.ellipse(0,8,38,30,0,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.ellipse(22,-18,22,20,0.3,0,Math.PI*2); ctx.fill(); ctx.restore(); ctx.restore(); }
+  ctx.fillStyle="#ffe040"; ctx.beginPath(); ctx.ellipse(0,8,38,30,0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(22,-18,22,20,0.3,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#ff8c00"; ctx.beginPath(); ctx.ellipse(40,-14,15,7,0.1,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle="#c06000"; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(28,-14); ctx.lineTo(50,-14); ctx.stroke();
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(28,-23,7,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#1a1a1a"; ctx.beginPath(); ctx.arc(29,-22,3.5,0,Math.PI*2); ctx.fill();
+  if(glitch){ ctx.fillStyle="rgba(0,255,255,0.1)"; ctx.fillRect(-45,-6,90,9); }
+  ctx.restore();
+};
+const DRAW_FNS:Record<string,DrawFn>={soggy_frog:drawSoggyFrog,sunset_guppy:drawSunsetGuppy,derpy_axolotl:drawDerpyAxolotl,mossy_turtle:drawMossyTurtle,cosmic_koi:drawCosmicKoi,glitchy_duck:drawGlitchyDuck};
+
+// ══════════════════════════════════════════════════════════════
+// DAY / NIGHT CYCLE
+// ══════════════════════════════════════════════════════════════
+
+type RGB3 = [number,number,number];
+function lerp3(a:number,b:number,t:number){return a+(b-a)*t;}
+function lerpRGB(a:RGB3,b:RGB3,t:number):RGB3{return[lerp3(a[0],b[0],t),lerp3(a[1],b[1],t),lerp3(a[2],b[2],t)];}
+function hexToRGB3(h:number):RGB3{return[(h>>16)&255,(h>>8)&255,h&255];}
+function rgb3Hex([r,g,b]:RGB3):number{return((r|0)<<16)|((g|0)<<8)|(b|0);}
+function rgb3Css([r,g,b]:RGB3):string{return`rgb(${r|0},${g|0},${b|0})`;}
+
+interface DayKF{t:number;sTop:RGB3;sUp:RGB3;sMid:RGB3;sBot:RGB3;ambC:RGB3;ambI:number;sunC:RGB3;sunI:number;sx:number;sy:number;sz:number;fogC:RGB3;starOp:number;}
+const DAY_KF:DayKF[]=[
+  {t:0.00,sTop:[2,5,16],  sUp:[4,9,21],   sMid:[6,14,32],   sBot:[8,16,36],   ambC:[60,80,140],ambI:0.62,sunC:[160,190,255],sunI:0.9, sx:-10,sy:20,sz:-4,  fogC:[14,22,44],  starOp:1.0},
+  {t:0.20,sTop:[5,8,18],  sUp:[12,10,38], sMid:[18,10,44],  sBot:[24,12,52],  ambC:[55,65,120],ambI:0.55,sunC:[140,160,230],sunI:0.75,sx:-14,sy:16,sz:-8,  fogC:[12,18,38], starOp:0.85},
+  {t:0.27,sTop:[7,8,14],  sUp:[24,14,36], sMid:[180,52,20], sBot:[228,88,48], ambC:[50,25,16], ambI:0.55,sunC:[255,120,48],sunI:1.2,  sx:-16,sy:6, sz:-8,  fogC:[30,14,18], starOp:0.3},
+  {t:0.35,sTop:[10,18,42],sUp:[28,48,90], sMid:[90,130,170],sBot:[220,168,90],ambC:[200,160,100],ambI:0.65,sunC:[255,210,130],sunI:1.8,sx:-12,sy:14,sz:-6,fogC:[40,70,110],starOp:0.0},
+  {t:0.50,sTop:[26,72,136],sUp:[48,110,190],sMid:[100,160,210],sBot:[160,200,230],ambC:[255,248,220],ambI:0.95,sunC:[255,250,230],sunI:2.3,sx:5,sy:26,sz:-8,fogC:[80,140,190],starOp:0.0},
+  {t:0.65,sTop:[14,40,80],sUp:[38,78,158],sMid:[80,140,190],sBot:[220,195,100],ambC:[255,220,160],ambI:0.8, sunC:[255,210,140],sunI:2.0,sx:16,sy:14,sz:6,  fogC:[70,110,160],starOp:0.0},
+  {t:0.73,sTop:[8,6,14],  sUp:[28,10,40], sMid:[148,48,18], sBot:[230,84,36], ambC:[255,96,48], ambI:0.55,sunC:[255,80,30], sunI:1.6,  sx:20,sy:7, sz:8,   fogC:[50,20,30], starOp:0.1},
+  {t:0.83,sTop:[5,4,8],   sUp:[14,6,22],  sMid:[50,10,22],  sBot:[80,14,28],  ambC:[62,72,130],ambI:0.58,sunC:[150,170,240],sunI:0.82,sx:-6,sy:18,sz:-4,  fogC:[12,16,36], starOp:0.65},
+  {t:1.00,sTop:[2,5,16],  sUp:[4,9,21],   sMid:[6,14,32],   sBot:[8,16,36],   ambC:[60,80,140],ambI:0.62,sunC:[160,190,255],sunI:0.9, sx:-10,sy:20,sz:-4,  fogC:[14,22,44],  starOp:1.0},
+];
+
+function getDayState(t:number){
+  let lo=DAY_KF[0],hi=DAY_KF[DAY_KF.length-1];
+  for(let i=0;i<DAY_KF.length-1;i++){if(t>=DAY_KF[i].t&&t<=DAY_KF[i+1].t){lo=DAY_KF[i];hi=DAY_KF[i+1];break;}}
+  const f=(hi.t===lo.t)?0:Math.max(0,Math.min(1,(t-lo.t)/(hi.t-lo.t)));
+  const lr=(a:RGB3,b:RGB3)=>lerpRGB(a,b,f);
+  const ln=(a:number,b:number)=>lerp3(a,b,f);
+  return{
+    skyGrad:`linear-gradient(to bottom,${rgb3Css(lr(lo.sTop,hi.sTop))} 0%,${rgb3Css(lr(lo.sUp,hi.sUp))} 28%,${rgb3Css(lr(lo.sMid,hi.sMid))} 65%,${rgb3Css(lr(lo.sBot,hi.sBot))} 100%)`,
+    starOp:ln(lo.starOp,hi.starOp),
+    ambCol:rgb3Hex(lr(lo.ambC,hi.ambC)), ambInt:ln(lo.ambI,hi.ambI),
+    sunCol:rgb3Hex(lr(lo.sunC,hi.sunC)), sunInt:ln(lo.sunI,hi.sunI),
+    sunX:ln(lo.sx,hi.sx), sunY:ln(lo.sy,hi.sy), sunZ:ln(lo.sz,hi.sz),
+    fogCol:rgb3Hex(lr(lo.fogC,hi.fogC)),
+  };
+}
+
+// ══════════════════════════════════════════════════════════════
+// SCENE CONSTANTS
+// ══════════════════════════════════════════════════════════════
+
+// Character starts on the land clearing beside the dock, facing toward the pond.
+const ROD_TIP    = new THREE.Vector3(0.6, 3.5, -4.2);
+const CHAR_POS   = new THREE.Vector3(-2.2, -0.22, 3.0);
+const POND_MIN_X = -8, POND_MAX_X = 7, POND_MIN_Z = -12, POND_MAX_Z = 0;
+const SHORE_BOUNDS={minX:-8.2,maxX:7.6,minZ:-10.8,maxZ:5.4};
+const MAP_BOUNDS={minX:-30,maxX:30,minZ:-36,maxZ:12};
+
+// ══════════════════════════════════════════════════════════════
+// THREE.JS SCENE BUILDER
+// ══════════════════════════════════════════════════════════════
+
+type SceneObjects = ReturnType<typeof buildScene>;
+
+// Pond shape (pondPts) spans x≈-9..7, z≈-13..3 → centre ~(0,-5), rx≈9, rz≈8
+function inPondXZ(x:number,z:number,pad=0){ return (x/(9+pad))**2+((z+5)/(8+pad))**2<1; }
+function onLand(x:number,z:number,pad=2){ return !inPondXZ(x,z,pad); }
+function isShoreArea(x:number,z:number,pad=0.35){
+  if(inPondXZ(x,z,pad)) return false;
+  return x>=SHORE_BOUNDS.minX && x<=SHORE_BOUNDS.maxX && z>=SHORE_BOUNDS.minZ && z<=SHORE_BOUNDS.maxZ;
+}
+function clampToShore(x:number,z:number){
+  return {
+    x:Math.max(SHORE_BOUNDS.minX,Math.min(SHORE_BOUNDS.maxX,x)),
+    z:Math.max(SHORE_BOUNDS.minZ,Math.min(SHORE_BOUNDS.maxZ,z)),
+  };
+}
+function clampToMap(x:number,z:number){
+  return {
+    x:Math.max(MAP_BOUNDS.minX,Math.min(MAP_BOUNDS.maxX,x)),
+    z:Math.max(MAP_BOUNDS.minZ,Math.min(MAP_BOUNDS.maxZ,z)),
+  };
+}
+
+function buildScene(container:HTMLDivElement) {
+  const W=window.innerWidth, H=window.innerHeight;
+  const renderer=new THREE.WebGLRenderer({ antialias:true, alpha:true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.setSize(W,H);
+  renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  renderer.toneMapping=THREE.LinearToneMapping; renderer.toneMappingExposure=1.0;
+  container.appendChild(renderer.domElement);
+  Object.assign(renderer.domElement.style,{position:"absolute",inset:"0",width:"100%",height:"100%",pointerEvents:"none"});
+
+  const scene=new THREE.Scene();
+  // Night fog — deep navy
+  scene.fog=new THREE.FogExp2(0x08101e,0.013);
+
+  const camera=new THREE.PerspectiveCamera(52,W/H,0.1,300);
+  camera.position.set(0,15,22);
+  camera.lookAt(0,0,-3);
+  scene.add(camera);
+
+  const starField=new THREE.Group();
+  const starPositions:number[]=[];
+  const starColors:number[]=[];
+  for(let i=0;i<220;i++){
+    const radius=120+Math.random()*140;
+    const theta=Math.random()*Math.PI*2;
+    const phi=Math.acos(2*Math.random()-1);
+    const x=radius*Math.sin(phi)*Math.cos(theta);
+    const y=radius*Math.cos(phi);
+    const z=radius*Math.sin(phi)*Math.sin(theta);
+    starPositions.push(x,y,z);
+    const brightness=0.7+Math.random()*0.3;
+    starColors.push(brightness,brightness,brightness);
+  }
+  const starGeo=new THREE.BufferGeometry();
+  starGeo.setAttribute("position",new THREE.Float32BufferAttribute(starPositions,3));
+  starGeo.setAttribute("color",new THREE.Float32BufferAttribute(starColors,3));
+  const starMat=new THREE.PointsMaterial({
+    size:0.28,
+    transparent:true,
+    opacity:0.95,
+    vertexColors:true,
+    depthWrite:false,
+    sizeAttenuation:true,
+  });
+  const starPoints=new THREE.Points(starGeo,starMat);
+  starPoints.renderOrder=-1;
+  starPoints.frustumCulled=false;
+  starField.add(starPoints);
+  scene.add(starField);
+
+  // ── Orbit controls ────────────────────────────────────────
+  const controls=new OrbitControls(camera, container);
+  controls.mouseButtons={ LEFT:null as any, MIDDLE:THREE.MOUSE.DOLLY, RIGHT:THREE.MOUSE.ROTATE };
+  controls.touches={ ONE:null as any, TWO:THREE.TOUCH.DOLLY_ROTATE };
+  controls.enableDamping=true; controls.dampingFactor=0.08;
+  controls.minDistance=6; controls.maxDistance=50;
+  controls.minPolarAngle=0.12; controls.maxPolarAngle=Math.PI*0.44;
+  controls.target.set(0,0,-3);
+
+  // ── Lights (animated by day/night cycle) ──────────────────
+  const ambientLight=new THREE.AmbientLight(0x3c5088,0.62);
+  scene.add(ambientLight);
+  const sun=new THREE.DirectionalLight(0xa0b8ff,0.9);
+  sun.position.set(-10,20,-4); sun.castShadow=true;
+  sun.shadow.mapSize.set(1024,1024);
+  sun.shadow.camera.near=0.1; sun.shadow.camera.far=100;
+  sun.shadow.camera.left=-28; sun.shadow.camera.right=28; sun.shadow.camera.top=28; sun.shadow.camera.bottom=-28;
+  scene.add(sun);
+  const hemiLight=new THREE.HemisphereLight(0x6080c0,0x1a2a14,0.4);
+  scene.add(hemiLight);
+
+  const fm=(c:number,flat=true)=>new THREE.MeshLambertMaterial({color:c,flatShading:flat});
+
+  // ── Terrain (organic valley floor) ───────────────────────
+  // Pond centre & radii used for slope math
+  const PCX=0, PCZ=-6, PRX=9.2, PRZ=7.2;
+  const terrGeo=new THREE.PlaneGeometry(100,90,52,52);
+  terrGeo.rotateX(-Math.PI/2);
+  const tp=terrGeo.attributes.position as THREE.BufferAttribute;
+  const colors=new Float32Array(tp.count*3);
+  for(let i=0;i<tp.count;i++){
+    const tx=tp.getX(i), tz=tp.getZ(i);
+    const ex=(tx-PCX)/PRX, ez=(tz-PCZ)/PRZ;
+    const eld=Math.sqrt(ex*ex+ez*ez);
+    const base=Math.sin(tx*0.21)*0.9+Math.cos(tz*0.17)*0.7+Math.sin(tx*0.48+tz*0.35)*0.35;
+    let y:number;
+    if(eld<1.0){
+      y=-0.08; // pond bed
+    } else if(eld<1.38){
+      const t=Math.max(0,Math.min(1,(eld-1.0)/0.38));
+      // smooth cubic ease
+      const te=t*t*(3-2*t);
+      y=-0.08*(1-te)+base*te;
+    } else {
+      y=base;
+    }
+    tp.setY(i,y);
+
+    const waterBlend=Math.max(0,Math.min(1,1-Math.max(0,eld-1.0)/0.75));
+    const heightBlend=Math.max(0,Math.min(1,(y+0.4)/1.8));
+    const pattern=0.5+0.5*Math.sin(tx*0.11+tz*0.08+y*0.6);
+    const dirt=new THREE.Color(0x6f4d2f);
+    const grass=new THREE.Color(0x4f6c2f);
+    const moss=new THREE.Color(0x6d8140);
+    const rock=new THREE.Color(0x4c4540);
+    let c=new THREE.Color();
+    if(y>0.9){
+      c.copy(rock);
+    } else if(y>0.25){
+      c.copy(grass).lerp(rock,0.16+heightBlend*0.08);
+    } else if(waterBlend>0.35){
+      c.copy(dirt).lerp(moss,0.25+pattern*0.15);
+    } else {
+      c.copy(grass).lerp(moss,0.2+pattern*0.18);
+    }
+    c.offsetHSL(0,0,waterBlend*0.02 - 0.015 + (pattern-0.5)*0.01);
+    colors[i*3]=c.r; colors[i*3+1]=c.g; colors[i*3+2]=c.b;
+  }
+  terrGeo.setAttribute("color",new THREE.BufferAttribute(colors,3));
+  terrGeo.computeVertexNormals();
+  const terrMesh=new THREE.Mesh(terrGeo,new THREE.MeshLambertMaterial({vertexColors:true,flatShading:true}));
+  terrMesh.receiveShadow=true; scene.add(terrMesh);
+
+  // ── Mountains (natural valley ridgeline, not a ring) ──────
+  // Placed asymmetrically: heavy backdrop behind pond, lighter sides
+  const mkPeak=(px:number,pz:number,h:number,r:number,c:number,segs:number,snowRatio:number)=>{
+    const g=new THREE.Group();
+    // Jagged rock body — slightly off-axis cone
+    const body=new THREE.Mesh(new THREE.ConeGeometry(r,h,segs,1),fm(c));
+    body.position.y=0; g.add(body);
+    // Secondary bump for less-perfect silhouette
+    const bump=new THREE.Mesh(new THREE.ConeGeometry(r*0.55,h*0.7,segs-1,1),fm(c));
+    bump.position.set(r*0.28,h*0.08,r*0.14); g.add(bump);
+    // Snow cap
+    if(snowRatio>0){
+      const snow=new THREE.Mesh(new THREE.ConeGeometry(r*snowRatio,h*snowRatio*1.1,segs,1),fm(0xdce8ee));
+      snow.position.y=h*(0.5-snowRatio*0.4); g.add(snow);
+    }
+    g.position.set(px,h/2-2,pz); g.rotation.y=Math.random()*Math.PI;
+    scene.add(g);
+  };
+
+  // Far backdrop — behind the pond (large, heavy)
+  mkPeak(-4,-34,32,16,0x2b3542,5,0.32);
+  mkPeak(12,-38,28,14,0x303848,5,0.28);
+  mkPeak(-18,-36,30,15,0x282e3c,6,0.30);
+  mkPeak(26,-32,24,12,0x2e3848,5,0.25);
+  mkPeak(-28,-30,26,13,0x263040,5,0.28);
+  mkPeak(3,-44,38,19,0x242a38,5,0.35);
+  mkPeak(-10,-42,34,17,0x202838,6,0.32);
+  // Side ridges (flanking the valley)
+  mkPeak(32,-18,20,10,0x303848,5,0.22);
+  mkPeak(-32,-20,22,11,0x2a3444,5,0.24);
+  mkPeak(36,-8,18,9,0x343c4c,5,0.20);
+  mkPeak(-36,-6,20,10,0x2c3644,5,0.22);
+  mkPeak(30,4,16,8,0x38404e,5,0.18);
+  mkPeak(-30,6,17,9,0x303848,5,0.20);
+  // Near shoulders (close, smaller — frame the scene)
+  mkPeak(-20,-16,14,7,0x3a4454,5,0.16);
+  mkPeak(20,-14,13,6,0x3c4656,5,0.14);
+  mkPeak(-16,-10,11,5,0x404a5a,5,0.12);
+  mkPeak(16,-8,10,5,0x424c5c,5,0.10);
+
+  // ── Pine tree groves (natural clusters, not ring) ─────────
+  const makePine=(x:number,z:number,h:number,tilt=0,ry=0)=>{
+    const g=new THREE.Group();
+    const trunk=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.14,h*0.3,5),fm(0x3a2010));
+    trunk.position.y=h*0.15; g.add(trunk);
+    let yOff=h*0.3,prevR=h*0.44;
+    for(let t=0;t<4;t++){
+      const th=h*0.4*(1-t*0.2),tr=prevR*(1-t*0.24);
+      const tier=new THREE.Mesh(new THREE.ConeGeometry(tr,th,7,1),fm(t<2?0x122018:0x0c1610));
+      tier.position.y=yOff+th*0.36; yOff+=th*0.52; prevR=tr; g.add(tier);
+    }
+    g.position.set(x,0,z); g.rotation.set(0,ry,tilt); return g;
+  };
+
+  // Grove 1: NW bank (large dense grove)
+  [[-8,5],[-10,3],[-12,6],[-9,8],[-11,10],[-7,7],[-13,3],[-14,7],[-10,11],[-8,12]].forEach(([x,z],i)=>{
+    if(onLand(x,z,1.5)) scene.add(makePine(x,z,4+Math.random()*3,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
+  });
+  // Grove 2: NE bank
+  [[8,4],[10,2],[12,5],[9,7],[11,9],[7,6],[14,4],[13,8]].forEach(([x,z])=>{
+    if(onLand(x,z,1.5)) scene.add(makePine(x,z,3.5+Math.random()*2.5,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
+  });
+  // Grove 3: Deep behind pond
+  [[-5,-14],[-3,-15],[0,-16],[3,-15],[5,-14],[-7,-13],[6,-13],[-2,-17],[2,-17],[-4,-16],[4,-16]].forEach(([x,z])=>{
+    if(onLand(x,z,1)) scene.add(makePine(x,z,5+Math.random()*3.5,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
+  });
+  // Sparse trees along ridges and farther away from shore
+  for(let i=0;i<14;i++){
+    const x=(Math.random()-0.5)*28, z=-12-Math.random()*8;
+    if(onLand(x,z,0)) scene.add(makePine(x,z,3+Math.random()*3,0.02*(Math.random()-0.5),Math.random()*Math.PI*2));
+  }
+  for(let i=0;i<18;i++){
+    const x=(Math.random()-0.5)*34, z=-16-Math.random()*16;
+    if(onLand(x,z,0)) scene.add(makePine(x,z,2.4+Math.random()*2.8,0.015*(Math.random()-0.5),Math.random()*Math.PI*2));
+  }
+  for(let i=0;i<12;i++){
+    const x=(Math.random()-0.5)*24, z=-22-Math.random()*10;
+    if(onLand(x,z,0)) scene.add(makePine(x,z,1.8+Math.random()*1.8,0.01*(Math.random()-0.5),Math.random()*Math.PI*2));
+  }
+
+  // ── Shore dressing ────────────────────────────────────────
+  const flowerColors=[0xff88aa,0xffdd44,0xffe0a0,0xff6688,0xffcc55,0xaaddff];
+  for(let i=0;i<40;i++){
+    const a=Math.random()*Math.PI*2, d=10+Math.random()*4.5;
+    const fx=PCX+Math.cos(a)*d*PRX/9, fz=PCZ+Math.sin(a)*d*PRZ/9;
+    if(!onLand(fx,fz,0.4)) continue;
+    const g=new THREE.Group();
+    const stem=new THREE.Mesh(new THREE.CylinderGeometry(0.01,0.013,0.22+Math.random()*0.18,4),fm(0x3a6028));
+    stem.position.y=0.11; g.add(stem);
+    const bloom=new THREE.Mesh(new THREE.SphereGeometry(0.055+Math.random()*0.045,6,4),fm(flowerColors[i%6]));
+    bloom.position.y=0.26+Math.random()*0.1; g.add(bloom);
+    g.position.set(fx,0,fz); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+  }
+  // Shore rocks
+  for(let i=0;i<28;i++){
+    const a=i/28*Math.PI*2,d=9.4+Math.random()*2;
+    const rx=PCX+Math.cos(a)*d, rz=PCZ+Math.sin(a)*d*(PRZ/PRX);
+    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(0.1+Math.random()*0.3,0),fm(0x706860));
+    rock.position.set(rx,-0.05,rz); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
+    rock.castShadow=true; scene.add(rock);
+  }
+  // Farther meadow rocks and boulders for depth
+  for(let i=0;i<40;i++){
+    const x=(Math.random()-0.5)*34, z=-14-Math.random()*18;
+    if(!onLand(x,z,0.8)) continue;
+    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(0.16+Math.random()*0.34,0),fm(0x62584b));
+    rock.position.set(x,-0.04+Math.random()*0.06,z); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0);
+    rock.castShadow=true; scene.add(rock);
+  }
+  // Wide meadow flowers for distance variation
+  for(let i=0;i<60;i++){
+    const x=(Math.random()-0.5)*36, z=-12-Math.random()*20;
+    if(!onLand(x,z,0.8)) continue;
+    const g=new THREE.Group();
+    const stem=new THREE.Mesh(new THREE.CylinderGeometry(0.008,0.012,0.15+Math.random()*0.08,4),fm(0x355a1e));
+    stem.position.y=0.08; g.add(stem);
+    const bloom=new THREE.Mesh(new THREE.BoxGeometry(0.08+Math.random()*0.04,0.06,0.08+Math.random()*0.04),fm(flowerColors[i%6]));
+    bloom.position.y=0.18; g.add(bloom);
+    g.position.set(x,0,z); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+  }
+  // Boulders on the land
+  for(let i=0;i<10;i++){
+    const a=Math.random()*Math.PI*2, d=12+Math.random()*5;
+    const bx=PCX+Math.cos(a)*d, bz=PCZ+Math.sin(a)*d;
+    if(!onLand(bx,bz,1)) continue;
+    const b=new THREE.Mesh(new THREE.DodecahedronGeometry(0.35+Math.random()*0.6,0),fm(0x646058));
+    b.position.set(bx,0.18,bz); b.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
+    b.castShadow=true; scene.add(b);
+  }
+
+  // ── Pond bed ──────────────────────────────────────────────
+  const pondPts:THREE.Vector2[]=[
+    [7,1.5],[7.5,-1],[6.5,-4],[5,-7.5],[2.5,-10.5],[0,-12.5],[-3,-13],
+    [-6,-12],[-8,-9.5],[-9,-6],[-8.5,-2.5],[-7,0],[-4.5,2],[-1,3],[3,3],[6,2],
+  ].map(([px,pz])=>new THREE.Vector2(px,-pz));
+  const pondShape=new THREE.Shape(); pondShape.splineThru(pondPts);
+  const bedGeo=new THREE.ShapeGeometry(pondShape,40); bedGeo.rotateX(-Math.PI/2);
+  const bedMesh=new THREE.Mesh(bedGeo,fm(0x14221a)); bedMesh.position.y=-1.4; scene.add(bedMesh);
+
+  // Underwater detail
+  for(let i=0;i<16;i++){
+    const r=new THREE.Mesh(new THREE.DodecahedronGeometry(0.08+Math.random()*0.24,0),fm(0x484038));
+    r.position.set((Math.random()-0.5)*11,-1.3,-4+Math.random()*-8);
+    r.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI); scene.add(r);
+  }
+  for(let i=0;i<12;i++){
+    const rh=0.4+Math.random()*0.9;
+    const reed=new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.022,rh,4),fm(0x285618));
+    reed.position.set((Math.random()-0.5)*10,-1.4+rh/2,-1-Math.random()*9); scene.add(reed);
+  }
+
+  // Fish shadows
+  const shadowMat=new THREE.MeshBasicMaterial({color:0x061018,transparent:true,opacity:0.16,depthWrite:false});
+  const fishShadows=[...Array(8)].map((_,i)=>{
+    const sm=shadowMat.clone(); sm.opacity=0.12+Math.random()*0.1;
+    const shadow=new THREE.Mesh(new THREE.CircleGeometry(0.5,10),sm);
+    shadow.rotation.x=-Math.PI/2; shadow.scale.set(1,1,0.3+Math.random()*0.3); shadow.position.y=-0.6;
+    scene.add(shadow);
+    return { mesh:shadow, cx:(Math.random()-0.5)*8, cz:-3-Math.random()*7, radius:1.6+Math.random()*3, speed:0.14+Math.random()*0.28, phase:i*0.9+Math.random() };
+  });
+
+  // ── WATER: ShapeGeometry (organic pond outline, no rectangle) ─
+  // flatShading:false avoids dark triangulation glitch on irregular ShapeGeo
+  const waterGeoPlane=new THREE.ShapeGeometry(pondShape,20);
+  waterGeoPlane.rotateX(-Math.PI/2);
+  const waterBaseY=new Float32Array(waterGeoPlane.attributes.position.count).fill(0);
+  const waterMesh=new THREE.Mesh(waterGeoPlane,new THREE.MeshPhongMaterial({
+    color:0x1e5ab4,
+    shininess:60,
+    specular:new THREE.Color(0x80b8e8),
+    transparent:true,
+    opacity:0.90,
+    flatShading:false,
+    side:THREE.FrontSide,
+  }));
+  // ShapeGeometry coords already map to world XZ — no offset needed
+  waterMesh.position.set(0,0.05,0); waterMesh.receiveShadow=false; scene.add(waterMesh);
+
+  // Foam/shore ring (slightly larger, very transparent)
+  const foamGeo=new THREE.ShapeGeometry(pondShape,36); foamGeo.rotateX(-Math.PI/2);
+  const foamMesh=new THREE.Mesh(foamGeo,new THREE.MeshBasicMaterial({color:0x80b4e8,transparent:true,opacity:0.15,depthWrite:false}));
+  foamMesh.scale.set(1.04,1,1.04); foamMesh.position.y=0.06; scene.add(foamMesh);
+
+  // Gentle mist over night water
+  const mistMeshes:THREE.Mesh[]=[];
+  for(let i=0;i<6;i++){
+    const mist=new THREE.Mesh(new THREE.PlaneGeometry(10+i*2,2),new THREE.MeshBasicMaterial({color:0x203858,transparent:true,opacity:0.018+i*0.004,side:THREE.DoubleSide,depthWrite:false}));
+    const a=i/6*Math.PI*2;
+    mist.position.set(Math.cos(a)*2.5,0.18+i*0.14,PCZ+Math.sin(a)*2.5); mist.rotation.y=a;
+    scene.add(mist); mistMeshes.push(mist);
+  }
+
+  // Lily pads (stay on surface)
+  const lilyMat=fm(0x265a20);
+  [[-2,-4],[3,-3.5],[-4,-6],[2,-7.5],[-1,-9.5],[4,-5],[5,-8],[-5,-5],[0,-11],[3,-10]].forEach(([lx,lz],i)=>{
+    const lily=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.5,0.04,14),lilyMat);
+    lily.position.set(lx,0.09,lz); scene.add(lily);
+    if(i%2===0){
+      const fl=new THREE.Mesh(new THREE.ConeGeometry(0.1,0.18,6),fm([0xff99aa,0xffdd44,0xfff0c0][i%3]));
+      fl.position.set(lx,0.22,lz); scene.add(fl);
+    }
+  });
+
+  // Ripple rings
+  const rippleRings=[0,1,2].map(()=>{
+    const ring=new THREE.Mesh(new THREE.RingGeometry(0.06,0.2,32),new THREE.MeshBasicMaterial({color:0x80b8e0,transparent:true,opacity:0,side:THREE.DoubleSide,depthWrite:false}));
+    ring.rotation.x=-Math.PI/2; ring.visible=false; scene.add(ring); return ring;
+  });
+
+  // ── Dock ──────────────────────────────────────────────────
+  const plankMat=fm(0x9a7248), postMat=fm(0x6b4c2e);
+  const dock=new THREE.Group();
+  for(let i=0;i<10;i++){
+    const p=new THREE.Mesh(new THREE.BoxGeometry(2.6,0.1,0.42),plankMat);
+    p.position.set(0,0.32,-i*0.47); p.castShadow=true; dock.add(p);
+  }
+  [[-1.3,-0.6,0],[1.3,-0.6,0],[-1.3,-0.6,-2.2],[1.3,-0.6,-2.2],[-1.3,-0.6,-4.4],[1.3,-0.6,-4.4]].forEach(([px,py,pz])=>{
+    const post=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.09,2.4,6),postMat);
+    post.position.set(px,py,pz); dock.add(post);
+  });
+  const dockRamp=new THREE.Mesh(new THREE.BoxGeometry(1.2,0.12,0.7),plankMat);
+  dockRamp.position.set(0.0,0.32,-3.55); dockRamp.rotation.z=0.0; dock.add(dockRamp);
+  dock.position.set(0.0,-0.08,2.6);
+  scene.add(dock);
+
+  // ── Character — rotation.y=PI faces toward pond (-Z) ──────
+  const char=new THREE.Group();
+  const addPart=(w:number,h:number,d:number,c:number,px:number,py:number,pz:number,rx=0,ry=0,rz=0)=>{
+    const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),fm(c));
+    m.position.set(px,py,pz); m.rotation.set(rx,ry,rz); m.castShadow=true; char.add(m); return m;
+  };
+  addPart(0.65,0.75,0.45,0x3a5878,0,1.38,0);      // torso
+  addPart(0.6,0.58,0.54,0xf0c880,0,2.05,0);        // head
+  addPart(0.82,0.07,0.82,0x543010,0,2.38,0);        // hat brim
+  addPart(0.52,0.38,0.52,0x543010,0,2.63,0);        // hat crown
+  addPart(0.54,0.08,0.54,0xb87020,0,2.42,0);        // hat band
+  // Eyes at local z=+0.28 → after rotation.y=PI → world z faces -Z (pond)
+  for(const ex of[-0.14,0.14]) addPart(0.08,0.08,0.06,0x1a1010,ex,2.04,0.28);
+  // Legs with slight dangle (seated on dock edge)
+  for(const lx of[-0.2,0.2]){
+    addPart(0.21,0.58,0.21,0x28283a,lx,0.82,0);
+    addPart(0.22,0.18,0.32,0x1a1208,lx,0.5,0.18);
+  }
+  // Arms
+  addPart(0.22,0.6,0.22,0x3a5878,0.5,1.62,0,0.18,0,-0.32);
+  addPart(0.22,0.5,0.22,0x3a5878,-0.5,1.42,0);
+  // Fishing rod — in char local space: extends +Z in local (= -Z world after rotation = toward pond)
+  const rod=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.038,2.8,5),fm(0x8a6028));
+  rod.position.set(0.55,2.58,0.4); rod.rotation.set(0.22,0,-0.18); rod.castShadow=true; char.add(rod);
+  char.position.copy(CHAR_POS);
+  char.rotation.y=Math.PI; // now faces -Z = toward pond
+  scene.add(char);
+  // Contact shadow blob under character on dock
+  const contactShadow=new THREE.Mesh(
+    new THREE.CircleGeometry(0.85,16),
+    new THREE.MeshBasicMaterial({color:0x000000,transparent:true,opacity:0.45,depthWrite:false})
+  );
+  contactShadow.rotation.x=-Math.PI/2;
+  contactShadow.position.set(CHAR_POS.x,0.18,CHAR_POS.z+0.1);
+  contactShadow.scale.set(1,1,0.55);
+  scene.add(contactShadow);
+
+  // ── Campsite: campfire on NW bank ─────────────────────────
+  const campfire=new THREE.Group();
+  for(let i=0;i<8;i++){
+    const a=i/8*Math.PI*2;
+    const s=new THREE.Mesh(new THREE.DodecahedronGeometry(0.15,0),fm(0x706a60));
+    s.position.set(Math.cos(a)*0.46,0.04,Math.sin(a)*0.46); campfire.add(s);
+  }
+  for(let i=0;i<3;i++){
+    const log=new THREE.Mesh(new THREE.CylinderGeometry(0.05,0.075,0.8,5),fm(0x4a2e18));
+    log.rotation.z=Math.PI/2; log.rotation.y=i/3*Math.PI; log.position.y=0.05; campfire.add(log);
+  }
+  const fireMat=new THREE.MeshBasicMaterial({color:0xff6a0a});
+  const fireMat2=new THREE.MeshBasicMaterial({color:0xffe048});
+  const fireOuter=new THREE.Mesh(new THREE.ConeGeometry(0.28,0.7,8),fireMat);
+  fireOuter.position.y=0.42; campfire.add(fireOuter);
+  const fireInner=new THREE.Mesh(new THREE.ConeGeometry(0.14,0.52,6),fireMat2);
+  fireInner.position.y=0.44; campfire.add(fireInner);
+  const campLight=new THREE.PointLight(0xff5c14,6,13);
+  campLight.position.y=0.95; campfire.add(campLight);
+  // Campfire — visible NW bank clearing, not buried in grove
+  campfire.position.set(-4.8,0.06,3.2); scene.add(campfire);
+  campLight.intensity=6; campLight.distance=16;
+  // Make fire visually larger
+  fireOuter.scale.set(1.5,1.4,1.5); fireInner.scale.set(1.2,1.3,1.2);
+
+  // Low-poly tent near campfire — same NW clearing, angled away from pond
+  const tentG=new THREE.Group();
+  const tentMat=fm(0x6a4838);
+  const tentShapeGeo=new THREE.BufferGeometry();
+  const tv=new Float32Array([
+    0,1.7,0,  -1.3,0,0.8,  1.3,0,0.8,
+    0,1.7,0,  -1.3,0,-0.8, 1.3,0,-0.8,
+    0,1.7,0,  -1.3,0,0.8,  -1.3,0,-0.8,
+    0,1.7,0,  1.3,0,0.8,   1.3,0,-0.8,
+  ]);
+  tentShapeGeo.setAttribute("position",new THREE.BufferAttribute(tv,3));
+  tentShapeGeo.computeVertexNormals();
+  const tentMesh=new THREE.Mesh(tentShapeGeo,tentMat);
+  tentMesh.castShadow=true; tentG.add(tentMesh);
+  // Tent door opening (darker panel)
+  const tentDoor=new THREE.Mesh(new THREE.PlaneGeometry(0.6,0.9),fm(0x2a1808));
+  tentDoor.position.set(0,0.45,0.81); tentG.add(tentDoor);
+  const tFloor=new THREE.Mesh(new THREE.BoxGeometry(2.6,0.05,1.6),fm(0x3a2818));
+  tFloor.position.y=-0.02; tentG.add(tFloor);
+  // Sleep ZZZ indicator (visual cue for interactivity)
+  tentG.position.set(-7.2,0.06,3.0); tentG.rotation.y=0.5; scene.add(tentG);
+
+  // Tackle box near dock on land
+  const tbG=new THREE.Group();
+  const tbBody=new THREE.Mesh(new THREE.BoxGeometry(0.65,0.28,0.38),fm(0x688858));
+  tbBody.position.y=0.14; tbG.add(tbBody);
+  const tbl=new THREE.Mesh(new THREE.BoxGeometry(0.65,0.06,0.38),fm(0x587848));
+  tbl.position.y=0.31; tbG.add(tbl);
+  tbG.position.set(-2.2,0.06,3.0); scene.add(tbG);
+
+  // Lantern (dock entrance, on land)
+  const lanternG=new THREE.Group();
+  ([
+    [new THREE.CylinderGeometry(0.11,0.14,0.1,8),fm(0x8a6028),[0,0,0]],
+    [new THREE.CylinderGeometry(0.09,0.11,0.32,8),fm(0xb08828),[0,0.21,0]],
+    [new THREE.CylinderGeometry(0.065,0.09,0.26,8),new THREE.MeshPhongMaterial({color:0xffd060,transparent:true,opacity:0.55,emissive:new THREE.Color(0xffaa20),emissiveIntensity:0.5}),[0,0.22,0]],
+    [new THREE.ConeGeometry(0.09,0.13,8),fm(0x8a6028),[0,0.44,0]],
+  ] as [any,any,[number,number,number]][]).forEach(([geo,mat,pos])=>{
+    const m=new THREE.Mesh(geo,mat); m.position.set(...pos); lanternG.add(m);
+  });
+  const lanternLight=new THREE.PointLight(0xff8820,3.5,7);
+  lanternLight.position.set(0,0.35,0); lanternG.add(lanternLight);
+  lanternG.position.set(1.6,0.32,0.7); scene.add(lanternG);
+
+  // Cooler
+  const coolerG=new THREE.Group();
+  const cBody=new THREE.Mesh(new THREE.BoxGeometry(0.75,0.5,0.5),fm(0x4a7a68));
+  cBody.position.y=0.25; coolerG.add(cBody);
+  const cLid=new THREE.Mesh(new THREE.BoxGeometry(0.77,0.09,0.52),fm(0x3a6858));
+  cLid.position.y=0.54; coolerG.add(cLid);
+  coolerG.position.set(-2.8,0.06,3.8); scene.add(coolerG);
+
+  // Signpost (NE bank)
+  const signG=new THREE.Group();
+  const sPost=new THREE.Mesh(new THREE.CylinderGeometry(0.045,0.065,1.9,5),fm(0x8a6028));
+  sPost.position.y=0.95; signG.add(sPost);
+  const sBoard=new THREE.Mesh(new THREE.BoxGeometry(1.0,0.42,0.06),fm(0xb08050));
+  sBoard.position.set(0.25,1.65,0); sBoard.rotation.y=0.2; signG.add(sBoard);
+  signG.position.set(3.2,0.06,3.4); scene.add(signG);
+
+  // ── Environmental details ─────────────────────────────────
+
+  // Fallen logs (horizontal cylinder + moss layer)
+  const makeLog=(lx:number,lz:number,ry:number,len:number)=>{
+    if(!onLand(lx,lz,1)) return;
+    const g=new THREE.Group();
+    const body=new THREE.Mesh(new THREE.CylinderGeometry(0.14,0.19,len,7),fm(0x3c2010));
+    body.rotation.z=Math.PI/2; g.add(body);
+    const moss=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.17,len,7),fm(0x204010));
+    moss.rotation.z=Math.PI/2; moss.position.y=0.1; g.add(moss);
+    g.position.set(lx,0.14,lz); g.rotation.y=ry; scene.add(g);
+  };
+  makeLog(5.5,2.5,0.6,2.4); makeLog(-2.5,5.8,2.1,3.0); makeLog(4.0,5.2,1.4,1.8);
+  makeLog(-5.5,2.8,0.3,2.0); makeLog(3.5,7.2,2.8,2.6);
+
+  // Mushrooms (cap + stalk clusters)
+  const makeMushroom=(mx:number,mz:number,scale=1)=>{
+    if(!onLand(mx,mz,0.8)) return;
+    const g=new THREE.Group();
+    [[0,0],[0.28,0.2],[-0.22,0.18]].forEach(([ox,oz],ci)=>{
+      const sc2=scale*(0.7+ci*0.18);
+      const stalk=new THREE.Mesh(new THREE.CylinderGeometry(0.04*sc2,0.06*sc2,0.22*sc2,6),fm(0xd8c8a8));
+      stalk.position.set(ox,0.11*sc2,oz); g.add(stalk);
+      const cap=new THREE.Mesh(new THREE.SphereGeometry(0.15*sc2,8,5,0,Math.PI*2,0,Math.PI*0.58),fm([0xc83020,0xd05828,0xe06018][ci%3]));
+      cap.scale.y=0.55; cap.position.set(ox,0.24*sc2,oz); g.add(cap);
+      // white spots
+      const spot=new THREE.Mesh(new THREE.CircleGeometry(0.03*sc2,5),fm(0xf8f0e8));
+      spot.rotation.x=-Math.PI/2; spot.position.set(ox+0.04*sc2,0.26*sc2,oz+0.05*sc2); g.add(spot);
+    });
+    g.position.set(mx,0,mz); scene.add(g);
+  };
+  makeMushroom(4.5,4.0); makeMushroom(-2.0,6.2); makeMushroom(2.5,3.2);
+  makeMushroom(-4.2,4.5,0.7); makeMushroom(6.2,3.8,1.3); makeMushroom(-1.5,8.5,0.8);
+  makeMushroom(5.0,6.5,0.6); makeMushroom(-6.0,6.0,0.9);
+
+  // Fern clusters (radiating blades near water edge)
+  const makeFern=(fx:number,fz:number,scale=1)=>{
+    if(!onLand(fx,fz,0.3)) return;
+    const g=new THREE.Group();
+    for(let fi=0;fi<6;fi++){
+      const blade=new THREE.Mesh(new THREE.ConeGeometry(0.3*scale,0.9*scale,5,1),fm(fi%2===0?0x2a5c18:0x1e4812));
+      blade.position.y=0.28*scale; blade.rotation.set(Math.PI*0.38,fi/6*Math.PI*2,0);
+      g.add(blade);
+    }
+    g.position.set(fx,0,fz); scene.add(g);
+  };
+  [[-1.5,1.5],[2.2,0.8],[4.5,-0.5],[-4.0,-0.5],[5.5,2.0],[-3.5,2.5],[1.0,7.5],[-5.0,5.0],[6.5,5.0],[-2.5,3.5]].forEach(([x,z])=>makeFern(x,z));
+  [[-6.3,0.8],[-5.4,-2.2],[6.1,-1.6],[3.8,1.2],[-2.7,2.1],[1.8,6.2],[-4.9,7.1],[5.6,4.9],[4.1,7.6],[-6.8,5.3]].forEach(([x,z])=>makeFern(x,z,0.7));
+
+  // Low bushes and reeds along the shore
+  for(let i=0;i<18;i++){
+    const bx=(Math.random()-0.5)*13; const bz=-1.5-Math.random()*10; if(!onLand(bx,bz,0.7)) continue;
+    const bush=new THREE.Group();
+    for(let j=0;j<5;j++){
+      const s=new THREE.Mesh(new THREE.SphereGeometry(0.12+Math.random()*0.08,6,4),fm(0x2d5d20));
+      s.position.set((Math.random()-0.5)*0.3,0.08+Math.random()*0.1,(Math.random()-0.5)*0.3); bush.add(s);
+    }
+    bush.position.set(bx,0,bz); scene.add(bush);
+  }
+  for(let i=0;i<16;i++){
+    const rx=(Math.random()-0.5)*12; const rz=-1-Math.random()*10; if(!onLand(rx,rz,1.2)) continue;
+    const reed=new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.022,0.45+Math.random()*0.35,4),fm(0x315a1d));
+    reed.position.set(rx,0.22+Math.random()*0.05,rz); reed.rotation.y=Math.random()*Math.PI; scene.add(reed);
+  }
+
+  // Small boulders / rocks clusters near logs
+  [[5.8,3.0],[-3.0,6.5],[2.8,7.8],[-6.8,3.5],[4.8,6.8],[-5.5,1.2],[3.2,5.7],[-2.4,8.0],[6.2,2.3],[-4.1,6.4]].forEach(([rx,rz])=>{
+    if(!onLand(rx,rz,1)) return;
+    for(let ri=0;ri<3;ri++){
+      const r=new THREE.Mesh(new THREE.DodecahedronGeometry(0.12+Math.random()*0.22,0),fm(0x5a5248));
+      r.position.set(rx+(Math.random()-0.5)*0.5,0.1,rz+(Math.random()-0.5)*0.5);
+      r.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0); scene.add(r);
+    }
+  });
+
+  // ── Bobber ────────────────────────────────────────────────
+  const bobberGroup=new THREE.Group();
+  bobberGroup.add(new THREE.Mesh(new THREE.SphereGeometry(0.14,10,8,0,Math.PI*2,0,Math.PI/2),new THREE.MeshPhongMaterial({color:0xd83030,shininess:80})));
+  bobberGroup.add(new THREE.Mesh(new THREE.SphereGeometry(0.14,10,8,0,Math.PI*2,Math.PI/2,Math.PI/2),new THREE.MeshPhongMaterial({color:0xf0f0f0,shininess:80})));
+  const ant=new THREE.Mesh(new THREE.CylinderGeometry(0.012,0.018,0.3,4),fm(0xc09040));
+  ant.position.y=0.3; bobberGroup.add(ant);
+  bobberGroup.visible=false; scene.add(bobberGroup);
+
+  // ── Fishing line ──────────────────────────────────────────
+  const lineGeo=new THREE.BufferGeometry().setFromPoints(Array(22).fill(null).map(()=>new THREE.Vector3()));
+  const fishLine=new THREE.Line(lineGeo,new THREE.LineBasicMaterial({color:0xddc8a0,transparent:true,opacity:0.75}));
+  fishLine.visible=false; scene.add(fishLine);
+
+  // ── Trajectory arc ────────────────────────────────────────
+  const arcGeo=new THREE.BufferGeometry().setFromPoints(Array(24).fill(null).map(()=>new THREE.Vector3()));
+  const arcLine=new THREE.Line(arcGeo,new THREE.LineDashedMaterial({color:0xffe870,dashSize:0.22,gapSize:0.16,opacity:0.65,transparent:true}));
+  arcLine.visible=false; scene.add(arcLine);
+  const aimDot=new THREE.Mesh(new THREE.CircleGeometry(0.22,12),new THREE.MeshBasicMaterial({color:0xffe060,transparent:true,opacity:0.55,depthWrite:false}));
+  aimDot.rotation.x=-Math.PI/2; aimDot.visible=false; scene.add(aimDot);
+
+  // ── Particles ─────────────────────────────────────────────
+  const MAX_P=300;
+  const pPos=new Float32Array(MAX_P*3).fill(9999);
+  const pCol=new Float32Array(MAX_P*3);
+  const pSz=new Float32Array(MAX_P).fill(0.12);
+  const pGeo=new THREE.BufferGeometry();
+  pGeo.setAttribute("position",new THREE.BufferAttribute(pPos,3));
+  pGeo.setAttribute("color",new THREE.BufferAttribute(pCol,3));
+  pGeo.setAttribute("size",new THREE.BufferAttribute(pSz,1));
+  const pSys=new THREE.Points(pGeo,new THREE.PointsMaterial({size:0.14,vertexColors:true,transparent:true,opacity:0.9,blending:THREE.AdditiveBlending,depthWrite:false,sizeAttenuation:true}));
+  scene.add(pSys);
+
+  const castPlane=new THREE.Plane(new THREE.Vector3(0,1,0),0);
+  const raycaster=new THREE.Raycaster();
+
+  const easterEggTarget=new THREE.Mesh(
+    new THREE.ConeGeometry(5.6,8.8,8,1),
+    new THREE.MeshBasicMaterial({transparent:true,opacity:0,depthWrite:false})
+  );
+  easterEggTarget.position.set(-10,27.7,-42);
+  easterEggTarget.userData.isEasterEgg=true;
+  easterEggTarget.name="coin-easter-egg";
+  scene.add(easterEggTarget);
+
+  return {
+    renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,
+    rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,
+    waterMesh,waterGeoPlane,waterBaseY,
+    ambientLight,sun,hemiLight,
+    charGroup:char,charShadow:contactShadow,tentG,
+    campfire,fireOuter,fireInner,campLight,lanternLight,fishShadows,castPlane,raycaster,easterEggTarget,
+  };
+}
+
+// ══════════════════════════════════════════════════════════════
+// CREATURE DISPLAY (2D canvas for viewfinder)
+// ══════════════════════════════════════════════════════════════
+
+function CreatureDisplay({creature,size=280}:{creature:Creature;size?:number}) {
+  const ref=useRef<HTMLCanvasElement>(null);
+  useEffect(()=>{
+    const canvas=ref.current; if(!canvas) return;
+    const ctx=canvas.getContext("2d")!;
+    let raf:number;
+    const t0=performance.now();
+    const draw=()=>{
+      const t=(performance.now()-t0)/1000;
+      ctx.clearRect(0,0,size,size);
+      const g=ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+      g.addColorStop(0,"#1e3040"); g.addColorStop(1,"#0a1820");
+      ctx.fillStyle=g; ctx.fillRect(0,0,size,size);
+      ctx.strokeStyle="rgba(80,160,200,0.1)"; ctx.lineWidth=1;
+      for(let r=size*0.1;r<size*0.55;r+=size*0.08){ ctx.beginPath(); ctx.ellipse(size/2,size*0.6,r,r*0.38,0,0,Math.PI*2); ctx.stroke(); }
+      if(creature.rarity!=="common"){
+        const gr=ctx.createRadialGradient(size/2,size*0.56,0,size/2,size*0.56,size*0.45);
+        const c=creature.rarity==="legendary"?"rgba(200,100,255,":"rgba(80,180,255,";
+        gr.addColorStop(0,c+"0.2)"); gr.addColorStop(1,c+"0)");
+        ctx.fillStyle=gr; ctx.beginPath(); ctx.arc(size/2,size*0.56,size*0.45,0,Math.PI*2); ctx.fill();
+      }
+      DRAW_FNS[creature.id]?.(ctx,size/2,size*0.57,t);
+      raf=requestAnimationFrame(draw);
+    };
+    draw(); return ()=>cancelAnimationFrame(raf);
+  },[creature,size]);
+  return <canvas ref={ref} width={size} height={size} style={{display:"block"}} />;
+}
+
+// ══════════════════════════════════════════════════════════════
+// POLAROID CARD  (redesigned)
+// ══════════════════════════════════════════════════════════════
+
+function PolaroidCard({photoUrl,creature,sizeCm,rotation,onDone}:{photoUrl:string;creature:Creature;sizeCm:number;rotation:number;onDone:()=>void}) {
+  const [stage,setStage]=useState(0);
+  useEffect(()=>{
+    const t1=setTimeout(()=>setStage(1),650);
+    const t2=setTimeout(()=>setStage(2),2000);
+    const t3=setTimeout(()=>onDone(),4400);
+    return ()=>{ clearTimeout(t1); clearTimeout(t2); clearTimeout(t3); };
+  },[onDone]);
+  const filters=["blur(16px) brightness(0.1) saturate(0)","blur(3px) grayscale(1) brightness(1.3)","blur(0) saturate(1.2) brightness(1.05)"];
+  const today=new Date();
+  const dateStr=`${today.toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})}`;
+  return (
+    <div style={{transform:`rotate(${rotation}deg)`,animation:"polDrop 0.55s cubic-bezier(0.34,1.56,0.64,1) both"}}>
+      <div className="sp-polaroid">
+        {/* Masking tape strip at top */}
+        <div className="sp-tape" />
+        <div className="sp-pol-photo">
+          <img src={photoUrl} alt={creature.name} style={{width:"100%",height:"100%",objectFit:"cover",display:"block",transition:"filter 1.4s ease",filter:filters[stage]}} />
+          {stage<2&&<div className="sp-pol-dev"><span>{stage===0?"developing...":"almost ready..."}</span></div>}
+        </div>
+        <div className="sp-pol-label" style={{opacity:stage===2?1:0,transition:"opacity 0.9s ease 0.4s"}}>
+          <div className="sp-pol-name" style={{color:RC[creature.rarity]}}>{creature.name}</div>
+          <div className="sp-pol-meta">{sizeCm} cm &nbsp;·&nbsp; Alpine Pond</div>
+          <div className="sp-pol-date">{dateStr}</div>
+          <div className="sp-pol-flavor">{creature.flavor}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+// GAME STATE
+// ══════════════════════════════════════════════════════════════
+// This section defines the shared state container for the current play session.
+// It tracks the fishing phase, the bobber position, the current creature, UI
+// feedback, particle effects, and the temporary text messages that appear in the world.
+
+function initGS():GS {
+  return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:3,biteWindow:0,reelMeter:0.5,reelTarget:0.5,reelTargetSize:0.22,reelHoldTime:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],mouseDown:false};
+}
+
+const STICKER_PALETTE=["🌿","⭐","🍂","🌸","💫","🐚","🌊","✨","🍀","🎋"];
+const SAVE_KEY="shutter-pond-save-v1";
+interface JournalPhoto{creature:Creature;sizeCm:number;photoUrl:string;id:number;slot:number|null;stickers:Array<{emoji:string;x:number;y:number;angle:number}>}
+interface SavedGame{photos:JournalPhoto[]; fishCoins:number; ownedItems:string[]; settings:{master:number;sfx:number;ambience:number;firstPerson:boolean;invertLook:boolean};}
+
+// ══════════════════════════════════════════════════════════════
+// MAIN APP
+// ══════════════════════════════════════════════════════════════
+// The main app component is the heart of the experience. It creates the Three.js
+// scene, handles fishing input, updates the game loop, and renders the HUD,
+// journal, shop, and settings overlays that surround the gameplay.
+
+export default function App() {
+  const containerRef=useRef<HTMLDivElement>(null);
+  const threeRef=useRef<SceneObjects|null>(null);
+  const gsRef=useRef<GS>(initGS());
+  const audioRef=useRef<ReturnType<typeof mkAudio>|null>(null);
+  const animRef=useRef(0);
+  const lastTRef=useRef(0);
+  const audioInited=useRef(false);
+  const skyRef=useRef<HTMLDivElement>(null);
+  const starsRef=useRef<HTMLDivElement>(null);
+  const compassDialRef=useRef<HTMLDivElement>(null);
+  // Start near dusk so we begin at night: 0=midnight, 0.5=noon, 0.75=sunset
+  const dayTimeRef=useRef(0.88);
+  // Character smooth movement target (lerp in render3D)
+  const charLerpRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
+  const charTargetRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
+  const charFacingYawRef=useRef(0);
+  const fpLookYawRef=useRef(0);
+  const fpLookPitchRef=useRef(0);
+  const fpLookActiveRef=useRef(false);
+  const moveTargetActiveRef=useRef(false);
+  const moveKeysRef=useRef({forward:false,back:false,left:false,right:false});
+  const sprintRef=useRef(false);
+  const moveVelRef=useRef(new THREE.Vector3(0,0,0));
+  const bobberPos=useRef(new THREE.Vector3(0,0,-5));
+  const castTarget=useRef(new THREE.Vector3(0,0,-5));
+  const scaledCastTarget=useRef(new THREE.Vector3(0,0,-5));
+
+  const [uiPhase,setUiPhase]=useState<Phase>("idle");
+  const [journalOpen,setJournalOpen]=useState(false);
+  const [photos,setPhotos]=useState<JournalPhoto[]>([]);
+  const [flashUI,setFlashUI]=useState(0);
+  const [chargeUI,setChargeUI]=useState(0);
+  const [reelUI,setReelUI]=useState({meter:0.5,target:0.5,targetSize:0.22,holdPct:0,visMeter:0.5,visTarget:0.5});
+  const reelMeterVisRef=useRef(0.5);
+  const reelTargetVisRef=useRef(0.5);
+  const [viewCreature,setViewCreature]=useState<Creature|null>(null);
+  const [viewSize,setViewSize]=useState(0);
+  const [photoData,setPhotoData]=useState<{url:string;creature:Creature;sizeCm:number;rotation:number}|null>(null);
+  const [floatTextsUI,setFloatTextsUI]=useState<FT[]>([]);
+  const [biteScreenPos,setBiteScreenPos]=useState<{x:number,y:number}|null>(null);
+  const [activePage,setActivePage]=useState(0);
+  const [stickerMode,setStickerMode]=useState<string|null>(null);
+  const [selectedPhoto,setSelectedPhoto]=useState<number|null>(null);
+  const [showSleepMenu,setShowSleepMenu]=useState(false);
+  const [showStore,setShowStore]=useState(false);
+  const [showSettings,setShowSettings]=useState(false);
+  const [hudVisible,setHudVisible]=useState(true);
+  const [settingsTab,setSettingsTab]=useState<"audio"|"graphics"|"gameplay"|"controls"|"more">("audio");
+  const [showTitleScreen,setShowTitleScreen]=useState(true);
+  const [fishCoins,setFishCoins]=useState(0);
+  const [ownedItems,setOwnedItems]=useState<Set<string>>(new Set());
+  const [settings,setSettings]=useState({
+    master:0.72,
+    music:0.6,
+    sfx:0.78,
+    ambience:0.34,
+    waterSounds:true,
+    firstPerson:false,
+    invertLook:false,
+    resolution:"1920x1080",
+    qualityPreset:"High" as "Low"|"Medium"|"High"|"Ultra",
+    vSync:true,
+    shadows:true,
+    antiAliasing:true,
+    viewDistance:0.7,
+    fov:70,
+    compassScale:0.8,
+    cameraSensitivity:0.5,
+    fishingAssist:true,
+    bobberIndicator:true,
+    defaultCastStrength:0.65,
+    autoSave:true,
+    tutorialHints:true,
+    vibration:true,
+    holdToReel:true,
+  });
+  const [firstPersonMode,setFirstPersonMode]=useState(false);
+  const [hasLoadedSave,setHasLoadedSave]=useState(false);
+
+  const initAudio=useCallback(()=>{
+    if(audioInited.current) return;
+    audioInited.current=true;
+    audioRef.current=mkAudio();
+    audioRef.current.startAmbient();
+    audioRef.current.setVolumes({master:settings.master,sfx:settings.sfx,ambience:settings.ambience});
+  },[settings]);
+
+  const saveGame=useCallback(()=>{
+    if(typeof window==="undefined") return;
+    const payload:SavedGame={
+      photos,
+      fishCoins,
+      ownedItems:Array.from(ownedItems),
+      settings,
+    };
+    window.localStorage.setItem(SAVE_KEY,JSON.stringify(payload));
+  },[photos,fishCoins,ownedItems,settings]);
+
+  const project3D=useCallback((pos:THREE.Vector3)=>{
+    if(!threeRef.current) return {x:0,y:0};
+    const {camera,renderer}=threeRef.current;
+    const p=pos.clone().project(camera);
+    return {x:(p.x+1)/2*renderer.domElement.clientWidth,y:(-p.y+1)/2*renderer.domElement.clientHeight};
+  },[]);
+
+  const spawnSplash3D=useCallback((x:number,z:number,n=14)=>{
+    const gs=gsRef.current;
+    for(let i=0;i<n;i++){
+      const a=(Math.random()-0.5)*Math.PI*2,sp=1.5+Math.random()*4;
+      gs.particles.push({x,y:0,z,vx:Math.cos(a)*sp,vy:2.5+Math.random()*4.5,vz:Math.sin(a)*sp,life:0.5+Math.random()*0.65,maxLife:1.15,r:0.35+Math.random()*0.3,g:0.78+Math.random()*0.22,b:0.9,sz:0.08+Math.random()*0.14,type:"splash"});
+    }
+  },[]);
+
+  const addFloatText=useCallback((wx:number,wy:number,wz:number,text:string,color:string)=>{
+    const gs=gsRef.current;
+    const {x,y}=project3D(new THREE.Vector3(wx,wy,wz));
+    gs.floatTexts.push({wx,wy,wz,vy:-1.3,text,color,life:2.8,maxLife:2.8,scale:0,sx:x,sy:y});
+  },[project3D]);
+
+  const capturePhoto=useCallback((creature:Creature,sizeCm:number)=>{
+    const sz=220,off=document.createElement("canvas");
+    off.width=sz; off.height=sz;
+    const oc=off.getContext("2d")!;
+    const g=oc.createRadialGradient(sz/2,sz/2,0,sz/2,sz/2,sz/2);
+    g.addColorStop(0,"#1e3040"); g.addColorStop(1,"#0a1820");
+    oc.fillStyle=g; oc.fillRect(0,0,sz,sz);
+    if(creature.rarity!=="common"){
+      const gr=oc.createRadialGradient(sz/2,sz*0.56,0,sz/2,sz*0.56,sz*0.44);
+      const col=creature.rarity==="legendary"?"rgba(200,100,255,":"rgba(80,180,255,";
+      gr.addColorStop(0,col+"0.2)"); gr.addColorStop(1,col+"0)");
+      oc.fillStyle=gr; oc.beginPath(); oc.arc(sz/2,sz*0.56,sz*0.44,0,Math.PI*2); oc.fill();
+    }
+    DRAW_FNS[creature.id]?.(oc,sz/2,sz*0.56,0.8+Math.random()*4);
+    return off.toDataURL();
+  },[]);
+
+  // ── Cast target scaling ───────────────────────────────────────────────
+  // When the player charges a cast, the throw should travel farther. This helper
+  // converts the raw pointer target into a cast destination that grows with the
+  // charge amount while still staying inside the pond bounds.
+  const getScaledTarget=useCallback(()=>{
+    const gs=gsRef.current;
+    const origin=new THREE.Vector3(CHAR_POS.x,0,CHAR_POS.z);
+    const dir=castTarget.current.clone().sub(origin);
+    dir.y=0;
+    const rawLen=dir.length();
+    // Guard: if player clicks on character, cast straight toward pond centre
+    if(rawLen<0.1){ dir.set(0,0,-1); }
+    else { dir.divideScalar(rawLen); }
+    const maxDist=Math.max(1.5,rawLen);
+    const chargedDist=1.5+(maxDist-1.5)*Math.max(0.08,gs.chargeLevel);
+    const result=origin.add(dir.multiplyScalar(chargedDist));
+    result.x=Math.max(POND_MIN_X,Math.min(POND_MAX_X,result.x));
+    result.z=Math.max(POND_MIN_Z,Math.min(POND_MAX_Z,result.z));
+    result.y=0;
+    return result;
+  },[]);
+
+  // ── Main gameplay update loop ────────────────────────────────────────
+  // This runs every frame and advances the fishing state. It manages movement,
+  // particles, bobber activity, bite timing, reeling, and the transitions between
+  // each phase of the catch loop.
+  const updateGame=useCallback((dt:number)=>{
+    const gs=gsRef.current;
+    gs.time+=dt;
+    gs.flashAlpha=Math.max(0,gs.flashAlpha-dt*2.5);
+    gs.shakeAmt*=0.78;
+
+    if(gs.phase==="idle"){
+      const keys=moveKeysRef.current;
+      const target=charTargetRef.current;
+      const sc=threeRef.current;
+      const inputForward=(keys.forward?1:0)+(keys.back?-1:0);
+      const inputSide=(keys.right?1:0)+(keys.left?-1:0);
+      const inputLen=Math.hypot(inputForward,inputSide);
+
+      let moveDir=new THREE.Vector3(0,0,0);
+      if(sc){
+        if(firstPersonMode){
+          moveDir.set(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0),fpLookYawRef.current);
+        } else {
+          const camDir=new THREE.Vector3();
+          sc.camera.getWorldDirection(camDir);
+          camDir.y=0;
+          if(camDir.lengthSq()<0.0001){ camDir.set(0,0,-1); }
+          else { camDir.normalize(); }
+          moveDir.copy(camDir);
+        }
+      }
+
+      if(inputLen>0){
+        moveTargetActiveRef.current=false;
+        const rightDir=new THREE.Vector3().crossVectors(moveDir,new THREE.Vector3(0,1,0)).normalize();
+        const desiredVx=(rightDir.x*(inputSide/inputLen))+(moveDir.x*(inputForward/inputLen));
+        const desiredVz=(rightDir.z*(inputSide/inputLen))+(moveDir.z*(inputForward/inputLen));
+        const desiredSpeed=sprintRef.current?6.6:4.4;
+        moveVelRef.current.x+=(desiredVx*desiredSpeed-moveVelRef.current.x)*Math.min(1,dt*13);
+        moveVelRef.current.z+=(desiredVz*desiredSpeed-moveVelRef.current.z)*Math.min(1,dt*13);
+      } else if(moveTargetActiveRef.current){
+        const dx=target.x-CHAR_POS.x;
+        const dz=target.z-CHAR_POS.z;
+        const dist=Math.hypot(dx,dz);
+        if(dist>0.06){
+          const desiredSpeed=Math.min(4.2,dist/Math.max(dt,0.001)*0.7);
+          const desiredVx=(dx/dist)*desiredSpeed;
+          const desiredVz=(dz/dist)*desiredSpeed;
+          moveVelRef.current.x+=(desiredVx-moveVelRef.current.x)*Math.min(1,dt*9);
+          moveVelRef.current.z+=(desiredVz-moveVelRef.current.z)*Math.min(1,dt*9);
+        } else {
+          moveTargetActiveRef.current=false;
+          const brake=Math.exp(-dt*11);
+          moveVelRef.current.x*=brake;
+          moveVelRef.current.z*=brake;
+        }
+      } else {
+        const brake=Math.exp(-dt*11);
+        moveVelRef.current.x*=brake;
+        moveVelRef.current.z*=brake;
+      }
+
+      const nextX=CHAR_POS.x+moveVelRef.current.x*dt;
+      const nextZ=CHAR_POS.z+moveVelRef.current.z*dt;
+      if(inPondXZ(nextX,nextZ,0.35)){
+        moveVelRef.current.x=0;
+        moveVelRef.current.z=0;
+      } else {
+      const clamped=clampToMap(nextX,nextZ);
+      if(clamped.x!==nextX) moveVelRef.current.x=0;
+      if(clamped.z!==nextZ) moveVelRef.current.z=0;
+      CHAR_POS.x=clamped.x;
+      CHAR_POS.z=clamped.z;
+      }
+      ROD_TIP.set(CHAR_POS.x+0.6,CHAR_POS.y+3.18,CHAR_POS.z-0.5);
+    }
+
+    // Ambient particles
+    if(Math.random()<dt*2.5&&gs.particles.filter(p=>p.type==="pollen").length<28){
+      gs.particles.push({x:(Math.random()-0.5)*24,y:0.5+Math.random()*3.5,z:-1-Math.random()*14,vx:(Math.random()-0.5)*0.4,vy:0.12+Math.random()*0.22,vz:(Math.random()-0.5)*0.18,life:3+Math.random()*5,maxLife:8,r:1,g:0.96,b:0.6,sz:0.07+Math.random()*0.055,type:"pollen"});
+    }
+    // Fireflies
+    if(Math.random()<dt&&gs.particles.filter(p=>p.type==="firefly").length<12){
+      gs.particles.push({x:(Math.random()-0.5)*22,y:0.5+Math.random()*2.5,z:-0.5-Math.random()*12,vx:(Math.random()-0.5)*0.55,vy:(Math.random()-0.5)*0.28,vz:(Math.random()-0.5)*0.38,life:2+Math.random()*4,maxLife:6,r:0.55,g:1,b:0.3,sz:0.1+Math.random()*0.09,type:"firefly"});
+    }
+    // Campfire sparks (origin = campfire position -3.8, ~0.8, 4.0)
+    if(Math.random()<dt*6){
+      gs.particles.push({x:-3.8+(Math.random()-0.5)*0.4,y:0.8+Math.random()*0.3,z:4.0+(Math.random()-0.5)*0.4,vx:(Math.random()-0.5)*0.8,vy:1.5+Math.random()*2.5,vz:(Math.random()-0.5)*0.8,life:0.4+Math.random()*0.5,maxLife:0.9,r:1,g:0.45+Math.random()*0.4,b:0.05,sz:0.05+Math.random()*0.07,type:"spark"});
+    }
+
+    gs.particles=gs.particles.filter(p=>{
+      p.x+=p.vx*dt*60; p.y+=p.vy*dt*60; p.z+=p.vz*dt*60;
+      if(p.type==="splash"||p.type==="spark") p.vy-=0.07*dt*60;
+      if(p.type==="pollen"){ p.vx+=Math.sin(gs.time*1.7+p.z*0.1)*0.012; }
+      if(p.type==="firefly"){ p.vx+=Math.sin(gs.time*1.3+p.z*0.06)*0.018; p.vy+=Math.cos(gs.time+p.x*0.05)*0.012; }
+      p.life-=dt; return p.life>0&&p.y>-3;
+    });
+
+    gs.floatTexts=gs.floatTexts.filter(ft=>{
+      ft.sy-=ft.vy*dt*55; ft.life-=dt; ft.scale=Math.min(1,ft.scale+dt*8); return ft.life>0;
+    });
+
+    switch(gs.phase){
+      case "charging":
+        gs.chargeLevel=Math.min(1,settings.defaultCastStrength+(gs.time-gs.chargeStartTime)/1.8*(1-settings.defaultCastStrength));
+        setChargeUI(gs.chargeLevel);
+        scaledCastTarget.current.copy(getScaledTarget());
+        break;
+      case "casting":{
+        gs.castAnimT+=dt*2.4;
+        const p=Math.min(1,gs.castAnimT),ease=1-(1-p)*(1-p);
+        bobberPos.current.lerpVectors(ROD_TIP,scaledCastTarget.current,ease);
+        bobberPos.current.y=ROD_TIP.y*(1-ease)+scaledCastTarget.current.y*ease+Math.sin(p*Math.PI)*3.5*gs.chargeLevel;
+        if(p>=1){
+          gs.phase="fishing"; gs.bobberLanded=true;
+          gs.biteDelay=2.2+Math.random()*4; gs.biteTimer=0;
+          bobberPos.current.copy(scaledCastTarget.current);
+          spawnSplash3D(scaledCastTarget.current.x,scaledCastTarget.current.z,16);
+          audioRef.current?.playSplash(); setUiPhase("fishing");
+        }
+        break;
+      }
+      case "fishing":
+        bobberPos.current.y=Math.sin(gs.time*2.1)*0.065;
+        if(Math.random()<dt*1.8){
+          gs.particles.push({x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
+        }
+        gs.biteTimer+=dt;
+        if(gs.biteTimer>=gs.biteDelay){ gs.phase="bite"; gs.biteWindow=0; audioRef.current?.playBite(); if(settings.vibration) navigator.vibrate?.(90); spawnSplash3D(bobberPos.current.x,bobberPos.current.z,12); gs.shakeAmt=9; setUiPhase("bite"); }
+        break;
+      case "bite":
+        gs.biteWindow+=dt;
+        bobberPos.current.y=-(Math.sin(gs.time*10)*0.16+0.13);
+        const biteWindowLimit=(settings.fishingAssist?2.5:1.6)*(ownedItems.has("comfy_chair")?1.5:1);
+        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=2+Math.random()*4; addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); setBiteScreenPos(null); }
+        break;
+      case "reeling": {
+        const rar=gs.currentCreature?.rarity??"common";
+        const leftDrift=rar==="legendary"?0.44:rar==="rare"?0.36:0.28;
+        const regionSpeed=rar==="legendary"?0.10:rar==="rare"?0.12:0.14;
+        const holdNeeded=rar==="legendary"?2.4:rar==="rare"?1.9:1.5;
+        const driftDelta=leftDrift*dt;
+        gs.reelMeter=Math.max(0,Math.min(1,gs.reelMeter-driftDelta));
+        reelMeterVisRef.current=Math.max(0,Math.min(1,reelMeterVisRef.current-driftDelta*0.82));
+        gs.reelTarget+=regionSpeed*dt*Math.sin(gs.time*1.7+1);
+        gs.reelTarget=Math.max(gs.reelTargetSize*0.5+0.02,Math.min(1-gs.reelTargetSize*0.5-0.02,gs.reelTarget));
+        reelTargetVisRef.current+=(gs.reelTarget-reelTargetVisRef.current)*Math.min(1,dt*2.2);
+        const inZone=Math.abs(reelMeterVisRef.current-reelTargetVisRef.current)<gs.reelTargetSize*0.5;
+        if(inZone) gs.reelHoldTime+=dt; else gs.reelHoldTime=Math.max(0,gs.reelHoldTime-dt*0.5);
+        setReelUI({meter:gs.reelMeter,target:gs.reelTarget,targetSize:gs.reelTargetSize,holdPct:Math.min(1,gs.reelHoldTime/holdNeeded),visMeter:reelMeterVisRef.current,visTarget:reelTargetVisRef.current});
+        if(settings.holdToReel&&gs.mouseDown){ gs.reelMeter=Math.min(1,gs.reelMeter+0.18*dt); }
+        if(gs.reelHoldTime>=holdNeeded){ gs.phase="caught"; gs.creatureT+=0; audioRef.current?.playSuccess(); if(settings.vibration) navigator.vibrate?.([50,40,80]); if(gs.currentCreature?.rarity==="legendary") audioRef.current?.playLegendary(); setViewCreature(gs.currentCreature); setViewSize(gs.currentSizeCm); setUiPhase("caught"); }
+        break;
+      }
+      case "caught": gs.creatureT+=dt; break;
+      case "snapping":
+        gs.flashAlpha=Math.min(1,gs.flashAlpha+dt*8);
+        if(gs.flashAlpha>=0.9&&!gs.snapTriggered){ gs.snapTriggered=true; const url=capturePhoto(gs.currentCreature!,gs.currentSizeCm); setPhotoData({url,creature:gs.currentCreature!,sizeCm:gs.currentSizeCm,rotation:(Math.random()-0.5)*6}); gs.phase="developing"; gs.bobberLanded=false; setUiPhase("developing"); }
+        break;
+    }
+
+    setFlashUI(gs.flashAlpha);
+    setFloatTextsUI([...gs.floatTexts]);
+    if(gs.phase==="bite"&&settings.bobberIndicator) setBiteScreenPos(project3D(new THREE.Vector3(bobberPos.current.x,1.6,bobberPos.current.z)));
+    else setBiteScreenPos(null);
+  },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength]);
+
+  // ── render3D ─────────────────────────────────────────────
+  const render3D=useCallback(()=>{
+    const sc=threeRef.current; if(!sc) return;
+    const gs=gsRef.current,t=gs.time;
+    const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,waterMesh,ambientLight,sun,hemiLight,fireOuter,fireInner,campLight,lanternLight,fishShadows,charGroup,charShadow}=sc;
+
+    // ── Character lerp to CHAR_POS ───────────────────────────────
+    charLerpRef.current.lerp(CHAR_POS,0.08);
+    charGroup.visible=!firstPersonMode;
+    charShadow.visible=!firstPersonMode;
+    charGroup.position.copy(charLerpRef.current);
+    charShadow.position.set(charLerpRef.current.x,0.34,charLerpRef.current.z+0.1);
+
+    const walkDir=new THREE.Vector3(moveVelRef.current.x,0,moveVelRef.current.z);
+    if(walkDir.lengthSq()>0.0001){
+      const targetYaw=Math.atan2(walkDir.x,walkDir.z);
+      charFacingYawRef.current=THREE.MathUtils.lerp(charFacingYawRef.current,targetYaw,0.18);
+    } else if(moveTargetActiveRef.current){
+      const dx=charTargetRef.current.x-charLerpRef.current.x;
+      const dz=charTargetRef.current.z-charLerpRef.current.z;
+      const dist=Math.hypot(dx,dz);
+      if(dist>0.04){
+        const targetYaw=Math.atan2(dx,dz);
+        charFacingYawRef.current=THREE.MathUtils.lerp(charFacingYawRef.current,targetYaw,0.12);
+      }
+    }
+    charGroup.rotation.y=charFacingYawRef.current;
+
+    // ── Day/Night cycle (1200s = 20 min full cycle, starts at night) ──
+    const dnt=(dayTimeRef.current+gs.time/1200)%1;
+    const ds=getDayState(dnt);
+    ambientLight.color.setHex(ds.ambCol); ambientLight.intensity=ds.ambInt;
+    sun.color.setHex(ds.sunCol); sun.intensity=ds.sunInt;
+    sun.position.set(ds.sunX,ds.sunY,ds.sunZ);
+    hemiLight.color.setHex(ds.ambCol); hemiLight.groundColor.setHex(ds.fogCol); hemiLight.intensity=ds.ambInt*0.55;
+    (scene.fog as THREE.FogExp2).color.setHex(ds.fogCol);
+    if(skyRef.current){
+      skyRef.current.style.background=ds.skyGrad;
+      const skyDir=new THREE.Vector3();
+      camera.getWorldDirection(skyDir);
+      const yaw=Math.atan2(skyDir.x,-skyDir.z);
+      const pitch=Math.atan2(skyDir.y,Math.hypot(skyDir.x,skyDir.z));
+      const skyShiftX=yaw*28;
+      const skyShiftY=pitch*16;
+      skyRef.current.style.transform=`translate3d(${skyShiftX}px,${skyShiftY}px,0)`;
+      skyRef.current.style.backgroundPosition=`${50+skyShiftX*0.08}% ${50+skyShiftY*0.06}%`;
+    }
+    if(starsRef.current){
+      const starDir=new THREE.Vector3();
+      camera.getWorldDirection(starDir);
+      const starYaw=Math.atan2(starDir.x,-starDir.z);
+      const starPitch=Math.atan2(starDir.y,Math.hypot(starDir.x,starDir.z));
+      const starShiftX=starYaw*42;
+      const starShiftY=starPitch*24;
+      starsRef.current.style.opacity="1";
+      starsRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
+      starsRef.current.style.backgroundPosition=`${50+starShiftX*0.12}% ${50+starShiftY*0.1}%`;
+    }
+
+    // Flat water surface with a gentle animated shimmer.
+    const shimmer=0.04+Math.sin(t*1.1)*0.02+Math.sin(t*1.7)*0.015;
+    const wMat=waterMesh.material as THREE.MeshPhongMaterial;
+    const nightBlend=Math.max(0,ds.starOp*0.4);
+    const dayR=Math.round(lerp3(30,18,nightBlend));
+    const dayG=Math.round(lerp3(90,60,nightBlend));
+    const dayB=Math.round(lerp3(180,120,nightBlend));
+    wMat.color.setRGB((dayR+shimmer*30)/255,(dayG+shimmer*20)/255,(dayB+shimmer*10)/255);
+    wMat.opacity=0.88+shimmer*0.06;
+    camera.fov=settings.fov;
+    camera.updateProjectionMatrix();
+    renderer.shadowMap.enabled=settings.shadows;
+    (scene.fog as THREE.FogExp2).density=0.013*(1.25-settings.viewDistance*0.5);
+    const qualityScale={Low:0.65,Medium:0.82,High:1,Ultra:1.25}[settings.qualityPreset];
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio,2)*qualityScale*(settings.antiAliasing?1:0.75));
+    const resolutionMatch=/^(\d+)x(\d+)$/.exec(settings.resolution);
+    if(resolutionMatch){
+      const resolutionScale=Math.min(1,parseInt(resolutionMatch[1],10)/window.innerWidth);
+      renderer.setSize(window.innerWidth*resolutionScale,window.innerHeight*resolutionScale,false);
+    }
+
+    // Campfire animation
+    const fs=0.88+Math.sin(t*8.2)*0.12+Math.sin(t*13.5)*0.06;
+    fireOuter.scale.set(fs,0.82+Math.sin(t*7.8)*0.18,fs);
+    fireInner.scale.set(fs*0.9,0.78+Math.sin(t*11)*0.22,fs*0.9);
+    // Campfire stronger at night, dimmer at noon
+    const campBase=lerp3(7,2,Math.max(0,Math.min(1,(ds.ambInt-0.3)/0.65)));
+    const lampBoost=ownedItems.has("night_lamp")?1.25:1;
+    campLight.intensity=(campBase+Math.sin(t*8.3)*campBase*0.14+Math.sin(t*11.7)*campBase*0.08)*lampBoost;
+    campLight.color.setHSL(0.07+Math.sin(t*3)*0.02,1,0.55+Math.sin(t*7)*0.05);
+    lanternLight.intensity=(2.2+Math.sin(t*3.2)*0.25)*lampBoost;
+
+    // Fish shadows
+    fishShadows.forEach(fs=>{
+      const a=t*fs.speed+fs.phase;
+      fs.mesh.position.x=fs.cx+Math.cos(a)*fs.radius;
+      fs.mesh.position.z=fs.cz+Math.sin(a)*fs.radius*0.6;
+      fs.mesh.rotation.y=-a+Math.PI/2;
+    });
+
+    // Bobber
+    const showBobber=["casting","fishing","bite","reeling"].includes(gs.phase);
+    bobberGroup.visible=showBobber;
+    if(showBobber){ bobberGroup.position.copy(bobberPos.current); bobberGroup.rotation.y=t*1.2; }
+
+    // Fishing line
+    fishLine.visible=showBobber;
+    if(fishLine.visible){
+      const bp=bobberPos.current;
+      const mid=new THREE.Vector3((ROD_TIP.x+bp.x)*0.5,Math.max(ROD_TIP.y,bp.y+1.5)+1.4,(ROD_TIP.z+bp.z)*0.5);
+      const curve=new THREE.QuadraticBezierCurve3(ROD_TIP,mid,bp);
+      lineGeo.setFromPoints(curve.getPoints(21));
+      (lineGeo.attributes.position as THREE.BufferAttribute).needsUpdate=true;
+    }
+
+    // Trajectory arc during charging
+    const showArc=gs.phase==="charging";
+    arcLine.visible=showArc; aimDot.visible=showArc;
+    if(showArc){
+      const sc2=scaledCastTarget.current;
+      const arcH=3.2*gs.chargeLevel;
+      const mid=new THREE.Vector3((ROD_TIP.x+sc2.x)*0.5,Math.max(ROD_TIP.y,0)+arcH+0.5,(ROD_TIP.z+sc2.z)*0.5);
+      const curve=new THREE.QuadraticBezierCurve3(ROD_TIP,mid,sc2);
+      arcGeo.setFromPoints(curve.getPoints(23));
+      arcLine.computeLineDistances();
+      (arcGeo.attributes.position as THREE.BufferAttribute).needsUpdate=true;
+      aimDot.position.set(sc2.x,0.05,sc2.z);
+      (aimDot.material as THREE.MeshBasicMaterial).opacity=0.35+gs.chargeLevel*0.5;
+    }
+
+    // Ripple rings
+    const showRipples=gs.bobberLanded&&["fishing","bite"].includes(gs.phase);
+    rippleRings.forEach((ring,i)=>{
+      ring.visible=showRipples;
+      if(showRipples){ const ph=((t*0.48+i/3)%1),s=0.4+ph*5; ring.scale.set(s,s,s); (ring.material as THREE.MeshBasicMaterial).opacity=(1-ph)*0.3; ring.position.set(bobberPos.current.x,0.01,bobberPos.current.z); }
+    });
+
+    // Particles
+    const parts=gs.particles, n=Math.min(parts.length,300);
+    for(let i=0;i<300;i++){
+      if(i<n){ const p=parts[i],a=p.life/p.maxLife; pPos[i*3]=p.x; pPos[i*3+1]=p.y; pPos[i*3+2]=p.z; pCol[i*3]=p.r*a; pCol[i*3+1]=p.g*a; pCol[i*3+2]=p.b*a; pSz[i]=p.sz*(p.type==="firefly"?2.5:1); }
+      else { pPos[i*3]=9999; pPos[i*3+1]=9999; pPos[i*3+2]=9999; }
+    }
+    pGeo.attributes.position.needsUpdate=true; pGeo.attributes.color.needsUpdate=true; pGeo.attributes.size.needsUpdate=true;
+    pSys.visible=n>0;
+
+    // Mist
+    mistMeshes.forEach((m,i)=>{ m.position.x+=Math.sin(t*0.08+i*1.1)*0.003; (m.material as THREE.MeshBasicMaterial).opacity=0.03+Math.sin(t*0.12+i)*0.012; });
+
+    controls.enabled=!firstPersonMode;
+    if(firstPersonMode){
+      const eyeWorld=charLerpRef.current.clone().add(new THREE.Vector3(0,1.72,0));
+      camera.position.copy(eyeWorld);
+      camera.rotation.order="YXZ";
+      camera.rotation.set(fpLookPitchRef.current, fpLookYawRef.current, 0);
+      camera.position.add(new THREE.Vector3(0,0,-0.08).applyEuler(camera.rotation));
+    } else {
+      // Camera shake
+      if(gs.shakeAmt>0.5){ camera.position.x+=((Math.random()-0.5)*gs.shakeAmt*0.018); camera.position.z+=((Math.random()-0.5)*gs.shakeAmt*0.018); }
+      controls.update();
+    }
+
+    if(compassDialRef.current){
+      const cameraDirection=new THREE.Vector3();
+      camera.getWorldDirection(cameraDirection);
+      const heading=Math.atan2(cameraDirection.x,-cameraDirection.z);
+      compassDialRef.current.style.transform=`rotate(${-heading}rad)`;
+    }
+
+    if(starsRef.current){
+      const az=controls.getAzimuthalAngle();
+      const po=controls.getPolarAngle();
+      const shiftX=Math.sin(az)*12;
+      const shiftY=(po-0.55*Math.PI)*8;
+      starsRef.current.style.backgroundPosition=`${50-shiftX}% ${50-shiftY}%`;
+    }
+
+    renderer.render(scene,camera);
+  },[firstPersonMode,settings.fov,settings.shadows,settings.viewDistance,settings.qualityPreset,settings.resolution,settings.antiAliasing]);
+
+  // ── Input ─────────────────────────────────────────────────
+  const getRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
+    const sc=threeRef.current; if(!sc) return null;
+    const{renderer,camera,raycaster,castPlane}=sc;
+    const rect=renderer.domElement.getBoundingClientRect();
+    const mx=((e.clientX-rect.left)/rect.width)*2-1;
+    const my=-((e.clientY-rect.top)/rect.height)*2+1;
+    raycaster.setFromCamera(new THREE.Vector2(mx,my),camera);
+    const hit=new THREE.Vector3();
+    if(!raycaster.ray.intersectPlane(castPlane,hit)) return null;
+    hit.x=Math.max(POND_MIN_X,Math.min(POND_MAX_X,hit.x));
+    hit.z=Math.max(POND_MIN_Z,Math.min(8,hit.z));
+    hit.y=0; return hit;
+  },[]);
+
+  const handlePointerDown=useCallback((e:React.PointerEvent)=>{
+    const isGameArea = containerRef.current?.contains(e.target as Node);
+    if (isGameArea){
+      const target = e.currentTarget as HTMLElement;
+      if (target.setPointerCapture) target.setPointerCapture(e.pointerId);
+    }
+    if(e.button===2 && firstPersonMode){
+      e.preventDefault();
+      fpLookActiveRef.current=true;
+      return;
+    }
+    if(e.button!==0) return;
+    initAudio();
+    const gs=gsRef.current; gs.mouseDown=true;
+    if(gs.phase==="reeling" && containerRef.current?.contains(e.target as Node)){
+      const clickBoost=gs.currentCreature?.rarity==="legendary"?0.14:gs.currentCreature?.rarity==="rare"?0.12:0.10;
+      gs.reelMeter=Math.min(1,gs.reelMeter+clickBoost);
+      reelMeterVisRef.current=Math.min(1,reelMeterVisRef.current+clickBoost*0.95);
+    }
+    if(gs.phase==="idle"){
+      const sc=threeRef.current;
+      if(sc){
+        const rect=sc.renderer.domElement.getBoundingClientRect();
+        const mx=((e.clientX-rect.left)/rect.width)*2-1;
+        const my=-((e.clientY-rect.top)/rect.height)*2+1;
+        sc.raycaster.setFromCamera(new THREE.Vector2(mx,my),sc.camera);
+        const rewardHits=sc.raycaster.intersectObjects([sc.easterEggTarget], true);
+        if(rewardHits.length>0){
+          setFishCoins(prev=>prev+1000);
+          addFloatText(sc.easterEggTarget.position.x,sc.easterEggTarget.position.y+2.2,sc.easterEggTarget.position.z,"+1000 coins","#f4d05c");
+          audioRef.current?.playSuccess();
+          return;
+        }
+      }
+
+      const hit=getRayHit(e);
+      if(!hit) return;
+      if(inPondXZ(hit.x,hit.z)){
+        castTarget.current.copy(hit);
+        scaledCastTarget.current.copy(hit);
+        gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time;
+        setUiPhase("charging");
+      } else {
+        const dx=hit.x-(-7.2), dz=hit.z-3.0;
+        if(Math.sqrt(dx*dx+dz*dz)<2.5){
+          setShowSleepMenu(true);
+        } else if(isShoreArea(hit.x,hit.z,0.35)){
+          const clamped=clampToShore(hit.x,hit.z);
+          charTargetRef.current.set(clamped.x,0.32,clamped.z);
+          moveTargetActiveRef.current=true;
+        }
+      }
+    }
+    if(gs.phase==="bite"){
+      const lureBoost=ownedItems.has("lucky_lure")||ownedItems.has("ancient_rod");
+      const caught=pickCreature(lureBoost,ownedItems.has("ancient_rod"));
+      gs.phase="reeling"; gs.currentCreature=caught; gs.currentSizeCm=parseFloat((Math.random()*44+5).toFixed(1));
+      // rarity difficulty: common=easy, rare=hard, legendary=brutal
+      const netBonus=ownedItems.has("bigger_net")?0.05:0;
+      const zoneSize=(caught.rarity==="legendary"?0.10:caught.rarity==="rare"?0.15:0.24)+netBonus+(settings.fishingAssist?0.08:0);
+      gs.reelMeter=0.5; gs.reelTarget=0.22+Math.random()*0.56; gs.reelTargetSize=zoneSize; gs.reelHoldTime=0;
+      reelMeterVisRef.current=0.5; reelTargetVisRef.current=gs.reelTarget;
+      audioRef.current?.playReel(); setUiPhase("reeling"); setBiteScreenPos(null);
+    }
+  },[initAudio,getRayHit,ownedItems]);
+
+  const handlePointerMove=useCallback((e:React.PointerEvent)=>{
+    const gs=gsRef.current;
+    if(firstPersonMode && fpLookActiveRef.current){
+      const yawDelta=settings.invertLook ? -e.movementX : e.movementX;
+      const pitchDelta=settings.invertLook ? -e.movementY : e.movementY;
+      fpLookYawRef.current += yawDelta * 0.0035 * settings.cameraSensitivity * 2;
+      fpLookPitchRef.current += pitchDelta * -0.0028 * settings.cameraSensitivity * 2;
+      fpLookPitchRef.current=Math.max(-0.5,Math.min(0.65,fpLookPitchRef.current));
+    }
+    if(gs.phase==="charging"){ const hit=getRayHit(e); if(hit){ castTarget.current.copy(hit); scaledCastTarget.current.copy(getScaledTarget()); } }
+  },[firstPersonMode,settings.invertLook,settings.cameraSensitivity,getRayHit,getScaledTarget]);
+
+  const handlePointerUp=useCallback((e:React.PointerEvent)=>{
+    if(e.button===2 && firstPersonMode){
+      fpLookActiveRef.current=false;
+      return;
+    }
+    if(e.button!==0 && e.button!==undefined) return;
+    const gs=gsRef.current; gs.mouseDown=false;
+    if(gs.phase==="charging"){
+      if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
+      scaledCastTarget.current.copy(getScaledTarget());
+      gs.phase="casting"; gs.castAnimT=0;
+      audioRef.current?.playCast(); setUiPhase("casting");
+    }
+  },[firstPersonMode,getScaledTarget]);
+
+  useEffect(()=>{
+    const onWindowPointerUp=(e:PointerEvent)=>{
+      if(e.button!==0) return;
+      const gs=gsRef.current;
+      if(!gs.mouseDown) return;
+      gs.mouseDown=false;
+      if(gs.phase==="charging"){
+        if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
+        scaledCastTarget.current.copy(getScaledTarget());
+        gs.phase="casting"; gs.castAnimT=0;
+        audioRef.current?.playCast(); setUiPhase("casting");
+      }
+    };
+    const onWindowKeyDown=(e:KeyboardEvent)=>{
+      const gs=gsRef.current;
+      if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement) return;
+      if(e.key==="j"||e.key==="J"){ setJournalOpen(open=>!open); return; }
+      if(e.key==="b"||e.key==="B"){ setShowStore(open=>!open); return; }
+      if(e.key==="Escape"){ setShowSettings(false); setShowStore(false); setShowSleepMenu(false); return; }
+      if(e.key==="h"||e.key==="H"){ setHudVisible(visible=>!visible); return; }
+      if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fin-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
+      if(e.key==="Shift"){ sprintRef.current=true; return; }
+      if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); initAudio(); gs.mouseDown=true; const centerTarget=new THREE.Vector3(0,0,-5); castTarget.current.copy(centerTarget); scaledCastTarget.current.copy(centerTarget); gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time; setUiPhase("charging"); return; }
+      if(gs.phase!=="idle") return;
+      if(e.key==="w"||e.key==="W") moveKeysRef.current.forward=true;
+      if(e.key==="s"||e.key==="S") moveKeysRef.current.back=true;
+      if(e.key==="a"||e.key==="A") moveKeysRef.current.left=true;
+      if(e.key==="d"||e.key==="D") moveKeysRef.current.right=true;
+    };
+    const onWindowKeyUp=(e:KeyboardEvent)=>{
+      if(e.key==="Shift"){ sprintRef.current=false; return; }
+      if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); const gs=gsRef.current; gs.mouseDown=false; if(gs.chargeLevel>=0.05){ scaledCastTarget.current.copy(getScaledTarget()); gs.phase="casting"; gs.castAnimT=0; audioRef.current?.playCast(); setUiPhase("casting"); } return; }
+      if(e.key==="w"||e.key==="W") moveKeysRef.current.forward=false;
+      if(e.key==="s"||e.key==="S") moveKeysRef.current.back=false;
+      if(e.key==="a"||e.key==="A") moveKeysRef.current.left=false;
+      if(e.key==="d"||e.key==="D") moveKeysRef.current.right=false;
+    };
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("keyup", onWindowKeyUp);
+    return ()=>{
+      window.removeEventListener("pointerup", onWindowPointerUp);
+      window.removeEventListener("keydown", onWindowKeyDown);
+      window.removeEventListener("keyup", onWindowKeyUp);
+    };
+  },[getScaledTarget]);
+
+  const handleSnap=useCallback(()=>{
+    const gs=gsRef.current; if(gs.phase!=="caught") return;
+    gs.phase="snapping"; gs.snapTriggered=false; gs.flashAlpha=0; gs.shakeAmt=20;
+    audioRef.current?.playShutter(); setUiPhase("snapping");
+  },[]);
+
+  const handlePhotoDone=useCallback(()=>{
+    if(!photoData) return;
+    const gs=gsRef.current;
+    setPhotos(prev=>[{creature:photoData.creature,sizeCm:photoData.sizeCm,photoUrl:photoData.url,id:Date.now(),slot:null,stickers:[]}, ...prev]);
+    const earned=FISH_VALUE[photoData.creature.rarity];
+    setFishCoins(prev=>prev+earned);
+    addFloatText(CHAR_POS.x,CHAR_POS.y+3.5,CHAR_POS.z,`+${earned}🪙`,RC[photoData.creature.rarity]);
+    gs.phase="idle"; gs.currentCreature=null; gs.bobberLanded=false;
+    setUiPhase("idle"); setPhotoData(null);
+  },[photoData,addFloatText]);
+
+  // ── Setup & loop ──────────────────────────────────────────
+  useEffect(()=>{
+    if(typeof window==="undefined") return;
+    try{
+      const cached=window.localStorage.getItem(SAVE_KEY);
+      if(cached){
+        const parsed:SavedGame=JSON.parse(cached);
+        setPhotos(parsed.photos||[]);
+        setFishCoins(parsed.fishCoins||0);
+        setOwnedItems(new Set(parsed.ownedItems||[]));
+        if(parsed.settings){ setSettings(prev=>({...prev,...parsed.settings})); setFirstPersonMode(Boolean(parsed.settings.firstPerson)); }
+      }
+    } catch {}
+    setHasLoadedSave(true);
+  },[]);
+
+  useEffect(()=>{
+    if(!hasLoadedSave||!settings.autoSave) return;
+    saveGame();
+  },[hasLoadedSave,settings.autoSave,saveGame]);
+
+  useEffect(()=>{
+    if(audioRef.current) audioRef.current.setVolumes({master:settings.master,music:settings.music,sfx:settings.sfx,ambience:settings.ambience});
+    audioRef.current?.setWaterSounds(settings.waterSounds);
+  },[settings]);
+
+  useEffect(()=>{
+    const container=containerRef.current; if(!container) return;
+    const sc=buildScene(container);
+    threeRef.current=sc;
+    const resize=()=>{ sc.renderer.setSize(window.innerWidth,window.innerHeight); sc.camera.aspect=window.innerWidth/window.innerHeight; sc.camera.updateProjectionMatrix(); };
+    window.addEventListener("resize",resize);
+    const loop=(ts:number)=>{
+      const dt=Math.min((ts-lastTRef.current)/1000,0.05); lastTRef.current=ts;
+      updateGame(dt); render3D();
+      animRef.current=requestAnimationFrame(loop);
+    };
+    animRef.current=requestAnimationFrame(loop);
+    return ()=>{ cancelAnimationFrame(animRef.current); window.removeEventListener("resize",resize); sc.controls.dispose(); sc.renderer.dispose(); container.removeChild(sc.renderer.domElement); };
+  },[updateGame,render3D]);
+
+  // ── Journal helpers ────────────────────────────────────────
+  const handleJournalPhotoClick=(photoId:number)=>{
+    if(stickerMode){ setPhotos(prev=>prev.map(p=>p.id===photoId?{...p,stickers:[...p.stickers,{emoji:stickerMode,x:40+Math.random()*40,y:40+Math.random()*40,angle:(Math.random()-0.5)*40}]}:p)); audioRef.current?.playSticker(); setStickerMode(null); }
+    else setSelectedPhoto(prev=>prev===photoId?null:photoId);
+  };
+  const handleSlotClick=(slot:number)=>{
+    if(selectedPhoto!==null){ setPhotos(prev=>prev.map(p=>p.id===selectedPhoto?{...p,slot}:p.slot===slot?{...p,slot:null}:p)); setSelectedPhoto(null); }
+  };
+  const catalogEntries=CREATURES.map(c=>({creature:c,caught:photos.find(p=>p.creature.id===c.id)}));
+
+  // ══════════════════════════════════════════════════════════════
+  // JSX
+  // ══════════════════════════════════════════════════════════════
+
+  return (
+    <div className={`sp-root ${hudVisible?"":"sp-hud-hidden"}`}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onPointerLeave={e=>{ if(gsRef.current.phase==="charging"){ gsRef.current.mouseDown=false; gsRef.current.phase="idle"; gsRef.current.chargeLevel=0; setUiPhase("idle"); } else if(gsRef.current.mouseDown) handlePointerUp(e); }}
+      style={{cursor:uiPhase==="idle"?"crosshair":uiPhase==="charging"?"grabbing":"default"}}
+      tabIndex={0}
+    >
+      {showTitleScreen&&(
+        <div className="sp-title-overlay" style={{position:"absolute", inset:0, zIndex:60}}>
+          <TitleScreenBridge
+            onStart={() => { setShowTitleScreen(false); initAudio(); }}
+            onOptions={() => { setShowTitleScreen(false); setSettingsTab("audio"); setShowSettings(true); }}
+            onResetProgress={() => { window.localStorage.removeItem(SAVE_KEY); window.location.reload(); }}
+          />
+        </div>
+      )}
+
+      {/* Sky gradient (shows through transparent WebGL canvas) */}
+      <div ref={skyRef} className="sp-sky" />
+      <div ref={starsRef} className="sp-stars" />
+      <div ref={containerRef} className="sp-3d" />
+
+      {/* Flash */}
+      <div className="sp-flash" style={{opacity:flashUI}} />
+
+      {/* Float texts */}
+      {floatTextsUI.map((ft,i)=>(
+        <div key={i} className="sp-float-text" style={{left:ft.sx,top:ft.sy,color:ft.color,opacity:Math.min(1,(ft.life/ft.maxLife)*2.5)*ft.scale,transform:`translate(-50%,-50%) scale(${ft.scale})`}}>{ft.text}</div>
+      ))}
+
+      {/* Bite emote bubble */}
+      {biteScreenPos&&(
+        <div className="sp-bite-bubble" style={{left:biteScreenPos.x,top:biteScreenPos.y-55}}>
+          <span className="sp-bite-inner">!</span>
+        </div>
+      )}
+
+      {/* ── STORE ───────────────────────────────────────────── */}
+      {showStore&&(
+        <div className="sp-sleep-overlay" onClick={()=>setShowStore(false)} onPointerDown={e=>e.stopPropagation()}>
+          <div className="sp-store-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
+            <div className="sp-sleep-title">🏪 POND SHOP</div>
+            <div className="sp-store-balance">🪙 {fishCoins} coins</div>
+            <div className="sp-store-grid">
+              {SHOP_ITEMS.map(item=>{
+                const owned=ownedItems.has(item.id);
+                const canAfford=fishCoins>=item.cost;
+                return(
+                  <div key={item.id} className={`sp-store-item${owned?" sp-store-owned":""}`}>
+                    <div className="sp-store-icon">{item.icon}</div>
+                    <div className="sp-store-info">
+                      <div className="sp-store-name">{item.name}</div>
+                      <div className="sp-store-desc">{item.desc}</div>
+                    </div>
+                    <button
+                      className="sp-store-buy"
+                      disabled={owned||!canAfford}
+                      onClick={()=>{
+                        if(owned||!canAfford) return;
+                        setFishCoins(p=>p-item.cost);
+                        setOwnedItems(p=>new Set([...p,item.id]));
+                      }}
+                    >{owned?"OWNED":`🪙${item.cost}`}</button>
+                  </div>
+                );
+              })}
+            </div>
+            <button className="sp-sleep-close" onClick={()=>setShowStore(false)}>CLOSE</button>
+          </div>
+        </div>
+      )}
+
+      {/* ── SETTINGS MENU ─────────────────────────────────── */}
+      {showSettings&&(
+        <div className="sp-sleep-overlay" onClick={()=>setShowSettings(false)} onPointerDown={e=>e.stopPropagation()}>
+          <div className="sp-settings-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
+            <div className="sp-settings-header">
+              <div className="sp-settings-title">☀ OPTIONS</div>
+              <button className="sp-settings-close" onClick={()=>setShowSettings(false)} aria-label="Close options">×</button>
+            </div>
+
+            <div className="sp-settings-tabs">
+              {[
+                {id:"audio",icon:"♫",label:"AUDIO"},
+                {id:"graphics",icon:"▣",label:"GRAPHICS"},
+                {id:"gameplay",icon:"◔",label:"GAMEPLAY"},
+                {id:"controls",icon:"⌨",label:"CONTROLS"},
+                {id:"more",icon:"⋯",label:"MORE"},
+              ].map(tab => (
+                <button key={tab.id} className={`sp-settings-tab ${settingsTab===tab.id?"sp-settings-tab-active":""}`} onClick={()=>setSettingsTab(tab.id as typeof settingsTab)}>
+                  <span className="sp-settings-tab-icon">{tab.icon}</span>
+                  <span>{tab.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="sp-settings-content">
+              {settingsTab==="audio"&&(
+                <div className="sp-settings-page">
+                  <div className="sp-settings-section-title">VOLUME</div>
+                  {[
+                    {key:"master",label:"Master",hint:"overall mix"},
+                    {key:"music",label:"Music",hint:"background tracks"},
+                    {key:"sfx",label:"SFX",hint:"casting, reeling, catches"},
+                    {key:"ambience",label:"Ambience",hint:"wind, birds, crickets"},
+                  ].map(row => (
+                    <div key={row.key} className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">{row.label}</div>
+                        <div className="sp-settings-form-hint">{row.hint}</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings[row.key as keyof typeof settings] as number * 100)}%</div>
+                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings[row.key as keyof typeof settings] as number} onChange={e=>setSettings(s=>({...s,[row.key]:parseFloat(e.target.value)}))} />
+                    </div>
+                  ))}
+
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Water Sounds</div>
+                        <div className="sp-settings-form-hint">ripples, splashes, rain</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.waterSounds ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.waterSounds} onClick={() => setSettings(s=>({...s,waterSounds:!s.waterSounds}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-eq">
+                      {Array.from({length:20},(_,i)=>(Math.sin(i*0.68)+1.2)/2).map((bar,idx)=>(
+                        <span key={idx} className="sp-settings-eq-bar" style={{height:`${Math.max(8, bar*34)}px`}} />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {settingsTab==="graphics"&&(
+                <div className="sp-settings-page">
+                  <div className="sp-settings-section-title">DISPLAY</div>
+                  <div className="sp-settings-form-row compact">
+                    <div className="sp-settings-form-label-wrap">
+                      <div className="sp-settings-form-label">Resolution</div>
+                    </div>
+                    <div className="sp-settings-resolution-picker">
+                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,resolution: s.resolution==="1280x720"?"1920x1080":"1280x720"}))}>‹</button>
+                      <div className="sp-settings-resolution-value">{settings.resolution}</div>
+                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,resolution: s.resolution==="1920x1080"?"1280x720":"1920x1080"}))}>›</button>
+                    </div>
+                  </div>
+
+                  <div className="sp-settings-form-row compact">
+                    <div className="sp-settings-form-label-wrap">
+                      <div className="sp-settings-form-label">Quality</div>
+                      <div className="sp-settings-form-hint">overall preset</div>
+                    </div>
+                    <div className="sp-settings-resolution-picker">
+                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>‹</button>
+                      <div className="sp-settings-resolution-value">{settings.qualityPreset}</div>
+                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>›</button>
+                    </div>
+                  </div>
+
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">VSync</div>
+                        <div className="sp-settings-form-hint">eliminates screen tearing</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.vSync ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.vSync} onClick={() => setSettings(s=>({...s,vSync:!s.vSync}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Shadows</div>
+                        <div className="sp-settings-form-hint">dynamic shadow casting</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.shadows ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.shadows} onClick={() => setSettings(s=>({...s,shadows:!s.shadows}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Anti-Aliasing</div>
+                        <div className="sp-settings-form-hint">smooth edges</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.antiAliasing ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.antiAliasing} onClick={() => setSettings(s=>({...s,antiAliasing:!s.antiAliasing}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">View Distance</div>
+                        <div className="sp-settings-form-hint">how far the forest renders</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings.viewDistance*100)}%</div>
+                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.viewDistance} onChange={e=>setSettings(s=>({...s,viewDistance:parseFloat(e.target.value)}))} />
+                    </div>
+                    <div className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">FOV</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings.fov)}</div>
+                      <input className="sp-settings-range" type="range" min="50" max="90" step="1" value={settings.fov} onChange={e=>setSettings(s=>({...s,fov:parseInt(e.target.value)}))} />
+                    </div>
+                    <div className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Compass Size</div>
+                        <div className="sp-settings-form-hint">resize the navigation dial</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings.compassScale*100)}%</div>
+                      <input className="sp-settings-range" type="range" min="0.6" max="1.2" step="0.05" value={settings.compassScale} onChange={e=>setSettings(s=>({...s,compassScale:parseFloat(e.target.value)}))} />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {settingsTab==="gameplay"&&(
+                <div className="sp-settings-page">
+                  <div className="sp-settings-section-title">CAMERA</div>
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">First Person</div>
+                        <div className="sp-settings-form-hint">immersive first-person view</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${firstPersonMode ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={firstPersonMode} onClick={() => { setFirstPersonMode(v=>!v); setSettings(s=>({...s,firstPerson:!s.firstPerson})); }}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Invert Y-Axis</div>
+                        <div className="sp-settings-form-hint">flip vertical camera controls</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.invertLook ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.invertLook} onClick={() => setSettings(s=>({...s,invertLook:!s.invertLook}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Camera Sensitivity</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings.cameraSensitivity*100)}%</div>
+                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.cameraSensitivity} onChange={e=>setSettings(s=>({...s,cameraSensitivity:parseFloat(e.target.value)}))} />
+                    </div>
+                  </div>
+
+                  <div className="sp-settings-section-title">FISHING</div>
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Fishing Assist</div>
+                        <div className="sp-settings-form-hint">easier bite timing window</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.fishingAssist ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.fishingAssist} onClick={() => setSettings(s=>({...s,fishingAssist:!s.fishingAssist}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Bobber Indicator</div>
+                        <div className="sp-settings-form-hint">highlight bobber when fish bites</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.bobberIndicator ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.bobberIndicator} onClick={() => setSettings(s=>({...s,bobberIndicator:!s.bobberIndicator}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-form-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Default Cast Strength</div>
+                      </div>
+                      <div className="sp-settings-form-value">{Math.round(settings.defaultCastStrength*100)}%</div>
+                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.defaultCastStrength} onChange={e=>setSettings(s=>({...s,defaultCastStrength:parseFloat(e.target.value)}))} />
+                    </div>
+                  </div>
+
+                  <div className="sp-settings-section-title">GENERAL</div>
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Auto-Save</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.autoSave ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.autoSave} onClick={() => setSettings(s=>({...s,autoSave:!s.autoSave}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Tutorial Hints</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.tutorialHints ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.tutorialHints} onClick={() => setSettings(s=>({...s,tutorialHints:!s.tutorialHints}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {settingsTab==="controls"&&(
+                <div className="sp-settings-page">
+                  <div className="sp-settings-section-title">CONTROLLER</div>
+                  <div className="sp-settings-card">
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Vibration</div>
+                        <div className="sp-settings-form-hint">haptic feedback on catches</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.vibration ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.vibration} onClick={() => setSettings(s=>({...s,vibration:!s.vibration}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Hold to Reel</div>
+                        <div className="sp-settings-form-hint">hold button instead of mash</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.holdToReel ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.holdToReel} onClick={() => setSettings(s=>({...s,holdToReel:!s.holdToReel}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="sp-settings-section-title">KEYBOARD BINDINGS</div>
+                  <div className="sp-settings-binding-list">
+                    {[
+                      ["Cast / Release","LMB / Space"],
+                      ["Rotate Camera","RMB"],
+                      ["Reel In","Hold LMB"],
+                      ["Move","WASD"],
+                      ["Sprint","Shift"],
+                      ["Journal","J"],
+                      ["Shop","B"],
+                      ["Pause","Esc"],
+                      ["Screenshot","F2"],
+                      ["Toggle HUD","H"],
+                    ].map(([label, value]) => (
+                      <div key={label} className="sp-settings-binding-row">
+                        <div className="sp-settings-form-label">{label}</div>
+                        <div className="sp-settings-binding-pill">{value}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {settingsTab==="more"&&(
+                <div className="sp-settings-page sp-settings-more-page">
+                  <div className="sp-settings-section-title">GAME</div>
+                  <div className="sp-settings-more-actions">
+                    <button className="sp-settings-action-btn" onClick={()=>{ saveGame(); setShowSettings(false); }}>
+                      <span className="sp-settings-action-icon">↓</span>
+                      <span className="sp-settings-action-copy">
+                        <strong>Save</strong>
+                        <small>Save your current progress</small>
+                      </span>
+                    </button>
+                    <button className="sp-settings-action-btn sp-settings-action-danger" onClick={()=>{ setShowSettings(false); setShowTitleScreen(true); }}>
+                      <span className="sp-settings-action-icon">⌂</span>
+                      <span className="sp-settings-action-copy">
+                        <strong>Return to Main Menu</strong>
+                        <small>Leave the pond and return to Film N Fin</small>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+          </div>
+        </div>
+      )}
+
+      {/* ── SLEEP MENU ─────────────────────────────────────── */}
+      {showSleepMenu&&(
+        <div className="sp-sleep-overlay" onClick={()=>setShowSleepMenu(false)} onPointerDown={e=>e.stopPropagation()}>
+          <div className="sp-sleep-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
+            <div className="sp-sleep-title">REST AT TENT</div>
+            <div className="sp-sleep-subtitle">Skip to time of day...</div>
+            {([
+              {label:"🌙 MIDNIGHT",icon:"🌙",t:0.0},
+              {label:"🌅 DAWN",icon:"🌅",t:0.25},
+              {label:"☀️ MORNING",icon:"☀️",t:0.38},
+              {label:"🌤 NOON",icon:"🌤",t:0.50},
+              {label:"🌇 DUSK",icon:"🌇",t:0.75},
+            ] as {label:string;icon:string;t:number}[]).map(opt=>(
+              <button key={opt.label} className="sp-sleep-btn" onClick={()=>{ dayTimeRef.current=opt.t-(gsRef.current.time/1200)%1; if(dayTimeRef.current<0) dayTimeRef.current+=1; setShowSleepMenu(false); }}>{opt.label}</button>
+            ))}
+            <button className="sp-sleep-close" onClick={()=>setShowSleepMenu(false)}>CANCEL</button>
+          </div>
+        </div>
+      )}
+
+      {/* ── CHARGING: Power bar ─────────────────────────────── */}
+      {uiPhase==="charging"&&(
+        <div className="sp-charge-wrap sp-hud-box">
+          <div className="sp-charge-label">CAST POWER</div>
+          <div className="sp-charge-bar">
+            <div className="sp-charge-fill" style={{width:`${chargeUI*100}%`,background:chargeUI<0.45?"#508030":chargeUI<0.8?"#e09030":"#c83818"}} />
+            <div className="sp-charge-shine" />
+          </div>
+          <div className="sp-charge-hint">release to cast</div>
+        </div>
+      )}
+
+      {/* ── REEL meter ──────────────────────────────────────── */}
+      {uiPhase==="reeling"&&(
+        <div className="sp-reel-wrap sp-hud-box">
+          <div className="sp-reel-label">KEEP IN THE ZONE</div>
+          <div className="sp-reel-bar">
+            <div className="sp-reel-zone" style={{left:`${(reelUI.visTarget-reelUI.targetSize*0.5)*100}%`,width:`${reelUI.targetSize*100}%`}} />
+            <div className="sp-reel-ind" style={{left:`calc(${(reelUI.visMeter)*100}% - 8px)`}} />
+          </div>
+          <div className="sp-hold-bar">
+            <div className="sp-hold-fill" style={{width:`${reelUI.holdPct*100}%`}} />
+          </div>
+          <div className="sp-reel-hint">Cursor drifts left; click to jump it right</div>
+        </div>
+      )}
+
+      {/* ── VIEWFINDER ──────────────────────────────────────── */}
+      {(uiPhase==="caught"||uiPhase==="snapping")&&viewCreature&&(
+        <div className="sp-overlay">
+          <div className="sp-vf-wrap">
+            <div className="sp-vf-camera-body">
+              <div className="sp-vf">
+                <CreatureDisplay creature={viewCreature} size={300} />
+                {(["tl","tr","bl","br"] as const).map(c=><div key={c} className={`sp-corner sp-corner-${c}`}/>)}
+                <div className="sp-ch-h"/><div className="sp-ch-v"/>
+                <div className="sp-vf-rarity" style={{color:RC[viewCreature.rarity]}}>{RL[viewCreature.rarity]}</div>
+                <div className="sp-vf-tag" style={{color:RC[viewCreature.rarity]}}>{viewCreature.name.toUpperCase()}</div>
+              </div>
+              <button className="sp-snap-btn" onClick={e=>{e.stopPropagation();handleSnap();}}>📷 SNAP</button>
+              <div className="sp-vf-meta">{viewSize} cm</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── POLAROID ────────────────────────────────────────── */}
+      {uiPhase==="developing"&&photoData&&(
+        <div className="sp-overlay sp-dev-bg">
+          <PolaroidCard photoUrl={photoData.url} creature={photoData.creature} sizeCm={photoData.sizeCm} rotation={photoData.rotation} onDone={handlePhotoDone}/>
+        </div>
+      )}
+
+      {/* ── JOURNAL ─────────────────────────────────────────── */}
+      <div className={`sp-journal ${journalOpen?"sp-journal-open":""}`}>
+        <div className="sp-journal-header">
+          <div className="sp-jh-title">Film N Fin</div>
+          <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches</div>
+        </div>
+        <div className="sp-journal-tabs">
+          <button className={`sp-tab ${activePage===0?"sp-tab-active":""}`} onClick={()=>setActivePage(0)}>Collection</button>
+          <button className={`sp-tab ${activePage===1?"sp-tab-active":""}`} onClick={()=>setActivePage(1)}>Album</button>
+        </div>
+        {activePage===0&&(
+          <div className="sp-page">
+            <div className="sp-page-title">Species</div>
+            {catalogEntries.map(({creature:c,caught})=>(
+              <div key={c.id} className={`sp-cat-row ${caught?"sp-cat-caught":""}`}>
+                <div className="sp-check" style={{borderColor:RC[c.rarity],background:caught?RC[c.rarity]:"transparent"}}>{caught?"✓":""}</div>
+                <div className="sp-cname" style={{color:caught?"#f0e0c0":"#b89572"}}>{c.name}</div>
+                <div className="sp-crar" style={{color:caught?"#f0d080":"#c39a72"}}>{c.rarity}</div>
+              </div>
+            ))}
+            {photos.length>0&&<>
+              <div className="sp-page-title" style={{marginTop:18}}>Photos</div>
+              <div className="sp-loose-grid">
+                {photos.map(ph=>(
+                  <div key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} onClick={()=>handleJournalPhotoClick(ph.id)}>
+                    <img src={ph.photoUrl} alt={ph.creature.name} className="sp-loose-img"/>
+                    <div className="sp-ph-name" style={{color:RC[ph.creature.rarity]}}>{ph.creature.name}</div>
+                    {ph.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
+                  </div>
+                ))}
+              </div>
+            </>}
+            {photos.length===0&&<div className="sp-empty">Cast your line to discover the creatures of Alpine Pond!</div>}
+          </div>
+        )}
+        {activePage===1&&(
+          <div className="sp-page">
+            <div className="sp-page-title">Scrapbook</div>
+            <div className="sp-slots">
+              {Array.from({length:6},(_,i)=>{
+                const sp=photos.find(p=>p.slot===i);
+                return (
+                  <div key={i} className={`sp-slot ${sp?"sp-slot-full":""}${selectedPhoto!==null&&!sp?" sp-slot-target":""}`} onClick={()=>handleSlotClick(i)}>
+                    {sp?<div className="sp-slot-ph" onClick={e=>{e.stopPropagation();handleJournalPhotoClick(sp.id);}}>
+                      <img src={sp.photoUrl} alt="" style={{width:"100%",display:"block",borderRadius:"2px"}}/>
+                      <div className="sp-slot-name" style={{color:RC[sp.creature.rarity]}}>{sp.creature.name}</div>
+                      {sp.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
+                    </div>:<div className="sp-slot-empty">{selectedPhoto!==null?"↓ place here":`Slot ${i+1}`}</div>}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="sp-page-title" style={{marginTop:16}}>Stickers</div>
+            <div className="sp-sticker-hint">{stickerMode?`placing ${stickerMode} — click a photo`:"select a sticker, then click a photo"}</div>
+            <div className="sp-sticker-row">
+              {STICKER_PALETTE.map(s=>(
+                <button key={s} className={`sp-sticker-btn ${stickerMode===s?"sp-sticker-on-btn":""}`} onClick={()=>{setStickerMode(p=>p===s?null:s);initAudio();}}>{s}</button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="sp-journal-deco">🍂 ⭐ 🌿</div>
+      </div>
+
+      {!showTitleScreen&&(
+        <>
+          {/* Journal toggle */}
+          <button className={`sp-jbtn ${journalOpen?"sp-jbtn-open":""}`} onClick={()=>{setJournalOpen(j=>!j);audioRef.current?.playPageTurn();initAudio();}} title="Field Journal">
+            <span>📖</span>
+            {photos.length>0&&!journalOpen&&<span className="sp-jbadge">{photos.length}</span>}
+          </button>
+
+          <button className={`sp-settings-toggle ${journalOpen?"sp-settings-toggle-journal-open":""}`} onClick={()=>{ initAudio(); setShowSettings(true); }} title="Settings">⚙</button>
+
+          {/* Coin + store buttons */}
+          <div className="sp-coin-hud sp-hud-box" onPointerDown={e=>e.stopPropagation()}>
+            <span className="sp-coin-val">🪙 {fishCoins}</span>
+            <button className="sp-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
+          </div>
+
+          <div className="sp-compass sp-hud-box" aria-label="Compass" style={{transform:`scale(${settings.compassScale})`,transformOrigin:"top right"}}>
+            <div className="sp-compass-pointer" />
+            <div ref={compassDialRef} className="sp-compass-dial">
+              <span className="sp-compass-cardinal sp-compass-n">N</span>
+              <span className="sp-compass-cardinal sp-compass-e">E</span>
+              <span className="sp-compass-cardinal sp-compass-s">S</span>
+              <span className="sp-compass-cardinal sp-compass-w">W</span>
+              <i className="sp-compass-tick sp-compass-tick-1" />
+              <i className="sp-compass-tick sp-compass-tick-2" />
+              <i className="sp-compass-tick sp-compass-tick-3" />
+              <i className="sp-compass-tick sp-compass-tick-4" />
+            </div>
+          </div>
+
+          {/* Catch counter */}
+          {photos.length>0&&<div className="sp-counter sp-hud-box">🐟 {photos.length}</div>}
+
+          {/* Idle hint */}
+          {uiPhase=="idle"&&settings.tutorialHints&&<div className="sp-hint">Hold + aim at the water &nbsp;·&nbsp; Release to cast &nbsp;·&nbsp; Right-drag to rotate camera</div>}
+
+          {/* Watermark */}
+          <div className="sp-watermark">FILM N FIN</div>
+        </>
+      )}
+
+      <style>{`
+        /* ══ Film N Fin palette ════════════════════════════════
+           panel-dark   : #2a1608   (outer panel, darkest wood)
+           panel-mid    : #3d2010   (inner panel fill)
+           panel-light  : #4e2c18   (hover/raised surfaces)
+           border-gold  : #c87828   (inactive border)
+           border-active: #e8a030   (selected / active border — golden)
+           text-cream   : #f0e0c0   (primary text)
+           text-muted   : #907060   (secondary / dimmed)
+           accent-orange: #d06820   (warm accent for fills)
+           track-dark   : #1a0c04   (bar tracks)
+           zone-green   : #508030   (safe zone color)
+           cursor-amber : #e09030   (indicator cursor)
+        ═════════════════════════════════════════════════════ */
+        *{ box-sizing:border-box; }
+        .sp-root{ position:relative; width:100vw; height:100vh; overflow:hidden; background:#0a0604; user-select:none; font-family:'VT323',monospace; }
+        .sp-hud-hidden .sp-jbtn,.sp-hud-hidden .sp-settings-toggle,.sp-hud-hidden .sp-coin-hud,.sp-hud-hidden .sp-compass,.sp-hud-hidden .sp-counter,.sp-hud-hidden .sp-hint,.sp-hud-hidden .sp-watermark{ display:none; }
+        .sp-sky{ position:absolute; inset:0; z-index:0; background:linear-gradient(to bottom,#050814 0%,#040912 35%,#060d1e 70%,#080f22 100%); transform-origin:center center; will-change:transform,background-position; }
+
+        /* ── Stars ──────────────────────────────────────────── */
+        .sp-stars{
+          position:absolute; inset:0; z-index:0; pointer-events:none; opacity:1; transform-origin:center center; will-change:transform,background-position;
+          background-image:
+            radial-gradient(1.5px 1.5px at 8% 7%,rgba(255,255,255,0.9) 0%,transparent 100%),
+            radial-gradient(1px 1px at 18% 3%,rgba(255,255,255,0.72) 0%,transparent 100%),
+            radial-gradient(2px 2px at 29% 10%,rgba(210,225,255,0.85) 0%,transparent 100%),
+            radial-gradient(1px 1px at 41% 5%,rgba(255,255,255,0.65) 0%,transparent 100%),
+            radial-gradient(1px 1px at 53% 9%,rgba(255,255,255,0.78) 0%,transparent 100%),
+            radial-gradient(1.5px 1.5px at 66% 4%,rgba(255,255,255,0.88) 0%,transparent 100%),
+            radial-gradient(1px 1px at 76% 12%,rgba(255,255,255,0.7) 0%,transparent 100%),
+            radial-gradient(2px 2px at 88% 6%,rgba(215,225,255,0.82) 0%,transparent 100%),
+            radial-gradient(1px 1px at 94% 14%,rgba(255,255,255,0.62) 0%,transparent 100%),
+            radial-gradient(1px 1px at 12% 19%,rgba(255,255,255,0.52) 0%,transparent 100%),
+            radial-gradient(1px 1px at 34% 22%,rgba(255,255,255,0.58) 0%,transparent 100%),
+            radial-gradient(1px 1px at 58% 18%,rgba(255,255,255,0.55) 0%,transparent 100%),
+            radial-gradient(1.5px 1.5px at 46% 15%,rgba(205,225,255,0.8) 0%,transparent 100%),
+            radial-gradient(1px 1px at 72% 20%,rgba(255,255,255,0.6) 0%,transparent 100%),
+            radial-gradient(1px 1px at 25% 28%,rgba(255,255,255,0.42) 0%,transparent 100%),
+            radial-gradient(1px 1px at 62% 30%,rgba(255,255,255,0.45) 0%,transparent 100%),
+            radial-gradient(2px 2px at 4% 32%,rgba(215,230,255,0.68) 0%,transparent 100%),
+            radial-gradient(1px 1px at 82% 24%,rgba(255,255,255,0.48) 0%,transparent 100%),
+            radial-gradient(1px 1px at 50% 34%,rgba(255,255,255,0.4) 0%,transparent 100%);
+          animation:starTwinkle 5s ease-in-out infinite alternate;
+        }
+        @keyframes starTwinkle{ from{opacity:1} to{opacity:0.7} }
+
+        .sp-3d{ position:absolute; inset:0; z-index:1; }
+        .sp-flash{ position:absolute; inset:0; background:#fff; pointer-events:none; z-index:30; }
+        .sp-float-text{ position:absolute; font-family:'VT323',monospace; font-size:18px; pointer-events:none; z-index:40; white-space:nowrap; text-shadow:0 2px 6px rgba(0,0,0,0.9); }
+
+        /* ── Bite bubble ─────────────────────────────────────── */
+        .sp-bite-bubble{ position:absolute; transform:translateX(-50%); z-index:42; pointer-events:none; display:flex; align-items:center; justify-content:center; animation:exclaimPop 0.42s steps(2,end) infinite alternate; filter:drop-shadow(2px 3px 0 rgba(26,12,4,0.85)); }
+        .sp-bite-inner{ color:#f4c75f; font-family:'Press Start 2P',monospace; font-size:34px; line-height:1; text-shadow:2px 2px 0 #8a4b12; }
+        @keyframes exclaimPop{ from{transform:translateX(-50%) translateY(2px) scale(0.94)} to{transform:translateX(-50%) translateY(-3px) scale(1.06)} }
+
+        /* ══ Shared HUD panel ══════════════════════════════════ */
+        .sp-hud-box{
+          background:#2a1608;
+          border:3px solid #c87828;
+          border-radius:6px;
+          box-shadow:0 6px 28px rgba(0,0,0,0.8), inset 0 1px 0 rgba(255,200,100,0.08);
+          image-rendering:pixelated;
+        }
+
+        /* ── Cast Power bar ──────────────────────────────────── */
+        .sp-charge-wrap{ position:absolute; bottom:72px; left:50%; transform:translateX(-50%); z-index:35; padding:14px 22px 12px; min-width:280px; }
+        .sp-charge-label{ font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; text-align:center; margin-bottom:12px; letter-spacing:1px; }
+        .sp-charge-bar{ position:relative; height:18px; background:#1a0c04; border-radius:2px; overflow:hidden; border:2px solid #6a3810; }
+        .sp-charge-fill{ height:100%; border-radius:1px; transition:width 0.06s,background 0.2s; }
+        .sp-charge-shine{ display:none; }
+        .sp-charge-hint{ font-family:'VT323',monospace; font-size:15px; color:#907060; text-align:center; margin-top:8px; }
+
+        /* ── Reel meter ──────────────────────────────────────── */
+        .sp-reel-wrap{ position:absolute; bottom:72px; left:50%; transform:translateX(-50%); z-index:35; padding:16px 28px 14px; min-width:420px; max-width:580px; width:62vw; }
+        .sp-reel-label{ font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; text-align:center; margin-bottom:16px; letter-spacing:1px; }
+        .sp-reel-bar{ position:relative; height:28px; background:#1a0c04; border-radius:2px; overflow:hidden; border:2px solid #6a3810; }
+        .sp-reel-zone{ position:absolute; top:0; height:100%; background:rgba(200,120,20,0.32); border-left:2px solid #c87828; border-right:2px solid #c87828; transition:left 0.16s ease-out,width 0.16s ease-out; }
+        .sp-reel-ind{ position:absolute; top:3px; height:calc(100% - 6px); width:12px; border-radius:2px; background:#e09030; box-shadow:0 0 6px rgba(220,140,40,0.7); transition:left 0.16s cubic-bezier(.2,.8,.2,1); }
+        .sp-hold-bar{ margin-top:8px; height:10px; background:#1a0c04; border-radius:2px; overflow:hidden; border:2px solid #6a3810; }
+        .sp-hold-fill{ height:100%; border-radius:1px; background:#508030; transition:width 0.1s; }
+        .sp-reel-hint{ font-family:'VT323',monospace; font-size:15px; color:#907060; text-align:center; margin-top:10px; }
+
+        /* ── Viewfinder / camera ─────────────────────────────── */
+        .sp-overlay{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,4,10,0.92); z-index:50; }
+        .sp-dev-bg{ background:rgba(2,4,10,0.97); }
+        .sp-vf-wrap{ position:fixed; top:14px; right:14px; z-index:57; animation:vfPop 0.4s cubic-bezier(0.34,1.56,0.64,1) both; }
+        @keyframes vfPop{ from{transform:scale(0.7);opacity:0} to{transform:scale(1);opacity:1} }
+        .sp-vf-camera-body{ position:relative; background:#2a1608; border-radius:4px; padding:8px; border:3px solid #c87828; box-shadow:0 12px 50px rgba(0,0,0,0.95); }
+        .sp-vf{ position:relative; width:248px; height:248px; border:2px solid #e8a030; border-radius:2px; overflow:hidden; }
+        .sp-corner{ position:absolute; width:16px; height:16px; }
+        .sp-corner-tl{ top:6px; left:6px; border-top:2px solid #e8a030; border-left:2px solid #e8a030; }
+        .sp-corner-tr{ top:6px; right:6px; border-top:2px solid #e8a030; border-right:2px solid #e8a030; }
+        .sp-corner-bl{ bottom:6px; left:6px; border-bottom:2px solid #e8a030; border-left:2px solid #e8a030; }
+        .sp-corner-br{ bottom:6px; right:6px; border-bottom:2px solid #e8a030; border-right:2px solid #e8a030; }
+        .sp-ch-h{ position:absolute; top:50%; left:0; right:0; height:1px; background:rgba(232,160,48,0.3); transform:translateY(-50%); }
+        .sp-ch-v{ position:absolute; left:50%; top:0; bottom:0; width:1px; background:rgba(232,160,48,0.3); transform:translateX(-50%); }
+        .sp-vf-rarity{ position:absolute; top:6px; left:6px; font-family:'Press Start 2P',monospace; font-size:7px; background:#2a1608; border:2px solid #c87828; padding:3px 7px; border-radius:2px; color:#f0e0c0; }
+        .sp-vf-tag{ position:absolute; bottom:6px; left:6px; right:6px; background:#2a1608; border:2px solid #c87828; border-radius:2px; padding:5px 8px; font-family:'Press Start 2P',monospace; font-size:7px; text-align:center; color:#f0e0c0; }
+        .sp-snap-btn{ display:block; margin:12px auto 0; padding:11px 36px; background:#3d2010; border:3px solid #e8a030; border-radius:4px; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:9px; cursor:pointer; letter-spacing:1px; transition:transform 0.1s,background 0.1s; pointer-events:all; }
+        .sp-snap-btn:hover{ background:#4e2c18; transform:scale(1.04); }
+        .sp-snap-btn:active{ transform:scale(0.96); }
+        .sp-vf-meta{ text-align:center; margin-top:8px; font-family:'Caveat',cursive; font-size:16px; color:#907060; }
+
+        /* ── Polaroid ─────────────────────────────────────────── */
+        .sp-polaroid{ background:#f0ead8; border-radius:3px; padding:10px 10px 52px; box-shadow:0 20px 50px rgba(0,0,0,0.7),0 0 0 1px rgba(0,0,0,0.2); width:240px; }
+        .sp-tape{ position:relative; left:50%; transform:translateX(-50%) rotate(-3deg); width:70px; height:18px; background:rgba(255,235,180,0.65); margin-bottom:6px; }
+        .sp-pol-photo{ position:relative; width:220px; height:220px; overflow:hidden; background:#1a1a1a; border-radius:1px; }
+        .sp-pol-dev{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
+        .sp-pol-dev span{ font-family:'Caveat',cursive; font-size:18px; color:rgba(255,255,255,0.5); animation:devPulse 1s infinite alternate; }
+        @keyframes devPulse{ from{opacity:0.3} to{opacity:0.85} }
+        .sp-pol-label{ padding-top:10px; }
+        .sp-pol-name{ font-family:'Caveat',cursive; font-size:20px; font-weight:700; color:#2a1808; margin-bottom:3px; }
+        .sp-pol-meta{ font-family:'Caveat',cursive; font-size:15px; color:#6a5040; margin-bottom:2px; }
+        .sp-pol-date{ font-family:'Caveat',cursive; font-size:13px; color:#9a8070; margin-bottom:5px; }
+        .sp-pol-flavor{ font-family:'Caveat',cursive; font-size:14px; color:#7a6858; font-style:italic; line-height:1.45; }
+        @keyframes polDrop{ from{transform:translateY(-60px) scale(0.75);opacity:0} to{opacity:1} }
+
+        /* ══ Journal panel style ═══════════════════════════════ */
+        .sp-journal{ position:absolute; top:0; left:-400px; width:380px; height:100%; background:#2a1608; border-right:4px solid #c87828; box-shadow:none; transition:left 0.4s cubic-bezier(0.34,1.3,0.64,1),box-shadow 0.3s; overflow-y:auto; overflow-x:hidden; z-index:60; }
+        .sp-journal-open{ left:0; box-shadow:8px 0 50px rgba(0,0,0,0.85); }
+        .sp-journal::-webkit-scrollbar{ width:4px; }
+        .sp-journal::-webkit-scrollbar-thumb{ background:#6a3810; border-radius:2px; }
+        .sp-journal-header{ padding:20px 18px 14px; border-bottom:3px solid #c87828; text-align:center; background:#1a0c04; }
+        .sp-jh-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0e0c0; margin-bottom:6px; line-height:1.8; }
+        .sp-jh-sub{ font-family:'VT323',monospace; font-size:17px; color:#c8a77f; }
+        .sp-journal-tabs{ display:flex; padding:0; gap:0; background:#1a0c04; border-bottom:3px solid #c87828; }
+        .sp-tab{ flex:1; padding:10px 0; border:none; border-right:2px solid #6a3810; background:#1a0c04; color:#c8a77f; font-family:'VT323',monospace; font-size:18px; cursor:pointer; transition:all 0.15s; }
+        .sp-tab:last-child{ border-right:none; }
+        .sp-tab-active{ background:#3d2010; color:#f0e0c0; border-bottom:3px solid #e8a030; margin-bottom:-3px; }
+        .sp-page{ padding:14px 16px 60px; }
+        .sp-page-title{ font-family:'Press Start 2P',monospace; font-size:8px; color:#e8a030; margin-bottom:12px; padding-bottom:8px; border-bottom:2px solid #4e2c18; letter-spacing:1px; }
+        .sp-cat-row{ display:flex; align-items:center; gap:10px; padding:8px 10px; margin-bottom:3px; border-radius:3px; border:2px solid transparent; transition:all 0.15s; cursor:default; }
+        .sp-cat-caught{ background:#3d2010; border-color:#6a3810; }
+        .sp-cat-row:not(.sp-cat-caught){ opacity:0.45; }
+        .sp-check{ width:18px; height:18px; border-radius:2px; border:2px solid; display:flex; align-items:center; justify-content:center; font-size:11px; color:#1a0c04; flex-shrink:0; transition:background 0.2s; font-weight:900; }
+        .sp-cname{ font-family:'VT323',monospace; font-size:19px; line-height:1; flex:1; color:#f0e0c0; text-shadow:1px 1px 0 #1a0c04; }
+        .sp-crar{ font-family:'VT323',monospace; font-size:16px; line-height:1; color:#f0d080; text-shadow:1px 1px 0 #1a0c04; }
+        .sp-loose-grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+        .sp-loose-ph{ background:#3d2010; border-radius:3px; padding:6px 6px 18px; cursor:pointer; transition:border-color 0.15s; position:relative; border:2px solid #6a3810; }
+        .sp-loose-ph:hover{ border-color:#c87828; }
+        .sp-ph-sel{ border-color:#e8a030 !important; box-shadow:0 0 14px rgba(232,160,48,0.4); }
+        .sp-loose-img{ width:100%; display:block; border-radius:1px; }
+        .sp-ph-name{ font-family:'VT323',monospace; font-size:16px; text-align:center; margin-top:6px; color:#f0e0c0; }
+        .sp-sticker-on{ position:absolute; font-size:16px; pointer-events:none; line-height:1; }
+        .sp-empty{ font-family:'VT323',monospace; font-size:18px; color:#c8a77f; text-align:center; margin-top:32px; line-height:1.35; text-shadow:1px 1px 0 #1a0c04; }
+        .sp-slots{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; }
+        .sp-slot{ border:2px dashed #6a3810; border-radius:3px; min-height:110px; cursor:pointer; transition:border-color 0.15s,background 0.15s; background:#1a0c04; display:flex; align-items:center; justify-content:center; }
+        .sp-slot:hover{ border-color:#c87828; }
+        .sp-slot-full{ border-style:solid; border-color:#c87828; background:#3d2010; }
+        .sp-slot-target{ border-color:#e8a030; background:rgba(232,160,48,0.08); animation:slotPulse 0.8s infinite alternate; }
+        @keyframes slotPulse{ from{border-color:rgba(232,160,48,0.5)} to{border-color:#e8a030} }
+        .sp-slot-empty{ font-family:'VT323',monospace; font-size:16px; color:#b89572; }
+        .sp-slot-ph{ width:100%; position:relative; padding:5px 5px 16px; cursor:pointer; }
+        .sp-slot-name{ font-family:'VT323',monospace; font-size:16px; text-align:center; margin-top:4px; color:#f0e0c0; }
+        .sp-sticker-hint{ font-family:'VT323',monospace; font-size:16px; color:#c8a77f; text-align:center; margin-bottom:10px; }
+        .sp-sticker-row{ display:flex; flex-wrap:wrap; gap:6px; justify-content:center; }
+        .sp-sticker-btn{ width:40px; height:40px; border:2px solid #6a3810; border-radius:3px; background:#3d2010; font-size:18px; cursor:pointer; transition:all 0.15s; display:flex; align-items:center; justify-content:center; }
+        .sp-sticker-btn:hover{ border-color:#c87828; background:#4e2c18; transform:scale(1.12); }
+        .sp-sticker-on-btn{ border-color:#e8a030; background:#4e2c18; box-shadow:0 0 10px rgba(232,160,48,0.4); transform:scale(1.12); }
+        .sp-journal-deco{ text-align:center; padding:20px 0 16px; font-size:20px; color:#6a3810; opacity:0.5; letter-spacing:10px; }
+
+        /* ── Journal button ───────────────────────────────────── */
+        .sp-jbtn{ position:fixed; top:16px; left:16px; width:48px; height:48px; border-radius:4px; background:#2a1608; border:3px solid #c87828; font-size:20px; cursor:pointer; z-index:61; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 18px rgba(0,0,0,0.7); transition:left 0.4s cubic-bezier(0.34,1.3,0.64,1),transform 0.1s; }
+        .sp-jbtn:hover{ transform:scale(1.08); border-color:#e8a030; }
+        .sp-jbtn:active{ transform:scale(0.93); }
+        .sp-jbtn-open{ left:388px; }
+        .sp-jbadge{ position:absolute; top:-7px; right:-7px; width:20px; height:20px; border-radius:2px; background:#d06820; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:8px; display:flex; align-items:center; justify-content:center; border:2px solid #e8a030; }
+
+        /* ── Counter (top-right) ─────────────────────────────── */
+        .sp-compass{ position:fixed; top:76px; right:16px; width:82px; height:82px; padding:0; z-index:40; overflow:hidden; border-radius:50%; background:#2a1608; border:3px solid #c87828; box-shadow:0 4px 18px rgba(0,0,0,0.7),inset 0 0 0 3px #1a0c04; }
+        .sp-compass::after{ content:""; position:absolute; inset:9px; border:1px solid rgba(232,160,48,0.38); border-radius:50%; pointer-events:none; }
+        .sp-compass-pointer{ position:absolute; z-index:3; top:7px; left:50%; width:0; height:0; transform:translateX(-50%); border-left:6px solid transparent; border-right:6px solid transparent; border-top:11px solid #e8a030; filter:drop-shadow(1px 1px 0 #5a2800); }
+        .sp-compass-dial{ position:absolute; inset:0; transform-origin:center; transition:transform 0.12s linear; }
+        .sp-compass-cardinal{ position:absolute; z-index:2; font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; text-shadow:1px 1px 0 #1a0c04; }
+        .sp-compass-n{ top:14px; left:50%; transform:translateX(-50%); color:#f0d080; }
+        .sp-compass-e{ top:50%; right:12px; transform:translateY(-50%); }
+        .sp-compass-s{ bottom:13px; left:50%; transform:translateX(-50%); }
+        .sp-compass-w{ top:50%; left:11px; transform:translateY(-50%); }
+        .sp-compass-tick{ position:absolute; left:50%; top:7px; width:2px; height:7px; background:#a25b18; transform-origin:1px 34px; }
+        .sp-compass-tick-1{ transform:rotate(45deg); }
+        .sp-compass-tick-2{ transform:rotate(135deg); }
+        .sp-compass-tick-3{ transform:rotate(225deg); }
+        .sp-compass-tick-4{ transform:rotate(315deg); }
+        .sp-counter{ position:fixed; top:166px; right:16px; padding:10px 16px; font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; z-index:40; }
+
+        /* ── Hint & watermark ────────────────────────────────── */
+        .sp-hint{ position:fixed; bottom:18px; left:50%; transform:translateX(-50%); color:rgba(200,160,100,0.5); font-family:'VT323',monospace; font-size:16px; pointer-events:none; white-space:nowrap; z-index:40; }
+        .sp-watermark{ position:fixed; bottom:14px; right:18px; color:rgba(200,140,80,0.1); font-family:'Press Start 2P',monospace; font-size:9px; letter-spacing:3px; pointer-events:none; z-index:40; }
+        .sp-coin-hud{ position:fixed; top:16px; right:16px; display:flex; align-items:center; gap:10px; padding:6px 12px; z-index:65; }
+        .sp-coin-val{ font-family:'Press Start 2P',monospace; font-size:10px; color:#f0d080; }
+        .sp-store-btn{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0e0c0; background:#3a1c08; border:2px solid #c87828; border-radius:4px; padding:5px 8px; cursor:pointer; }
+        .sp-store-btn:hover{ background:#5a2c10; border-color:#e8a030; }
+        .sp-settings-toggle{ position:fixed; top:16px; left:76px; width:48px; height:48px; border-radius:4px; background:#2a1608; border:3px solid #c87828; color:#f0e0c0; cursor:pointer; font-size:20px; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 18px rgba(0,0,0,0.7); z-index:61; transition:left 0.4s cubic-bezier(0.34,1.3,0.64,1),transform 0.1s,border-color 0.15s; }
+        .sp-settings-toggle-journal-open{ left:448px; }
+        .sp-settings-toggle:hover{ transform:scale(1.08); border-color:#e8a030; }
+        .sp-settings-toggle:active{ transform:scale(0.93); }
+        @media (max-width:520px){ .sp-journal{ width:min(380px,calc(100vw - 16px)); } .sp-jbtn-open{ left:calc(min(380px,100vw - 16px) + 8px); } .sp-settings-toggle-journal-open{ left:calc(min(380px,100vw - 16px) + 68px); } }
+        .sp-settings-panel{ padding:18px 18px 20px; display:flex; flex-direction:column; gap:12px; min-width:640px; max-width:760px; max-height:82vh; overflow:hidden; background:#201107; }
+        .sp-settings-header{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding-bottom:8px; border-bottom:2px solid #6a3810; }
+        .sp-settings-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0e0c0; letter-spacing:1px; }
+        .sp-settings-close{ width:30px; height:30px; border:2px solid #6a3810; border-radius:4px; background:#1a0c04; color:#f0e0c0; font-size:16px; cursor:pointer; }
+        .sp-settings-close:hover{ border-color:#e8a030; }
+        .sp-settings-tabs{ display:grid; grid-template-columns:repeat(5,1fr); gap:8px; }
+        .sp-settings-tab{ display:flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:8px 10px; background:#1a0c04; border:2px solid #6a3810; border-radius:4px; color:#a07858; font-family:'Press Start 2P',monospace; font-size:8px; cursor:pointer; }
+        .sp-settings-tab:hover{ color:#f0e0c0; border-color:#c87828; }
+        .sp-settings-tab-active{ background:#3d2010; border-color:#e8a030; color:#f0e0c0; box-shadow:inset 0 0 0 1px rgba(255,220,150,0.2); }
+        .sp-settings-tab-icon{ font-size:12px; }
+        .sp-settings-content{ overflow:auto; padding-right:4px; display:flex; flex-direction:column; gap:14px; }
+        .sp-settings-page{ display:flex; flex-direction:column; gap:10px; }
+        .sp-settings-section-title{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0d080; letter-spacing:1px; margin-top:4px; }
+        .sp-settings-form-row{ display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:10px; padding:8px 10px; background:#1a0c04; border:2px solid #4a2808; border-radius:4px; }
+        .sp-settings-form-row.compact{ grid-template-columns:minmax(0,1fr) auto; }
+        .sp-settings-form-label-wrap{ display:flex; flex-direction:column; gap:2px; min-width:0; }
+        .sp-settings-form-label{ font-family:'VT323',monospace; font-size:19px; line-height:1; color:#f0e0c0; }
+        .sp-settings-form-hint{ font-family:'VT323',monospace; font-size:15px; line-height:1; color:#a07858; }
+        .sp-settings-form-value{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0d080; }
+        .sp-settings-range{ grid-column:1 / span 2; width:100%; accent-color:#e8a030; cursor:pointer; }
+        .sp-settings-resolution-picker{ display:flex; align-items:center; gap:6px; }
+        .sp-settings-step-btn{ width:28px; height:28px; border:2px solid #6a3810; border-radius:4px; background:#2a1608; color:#f0e0c0; font-size:14px; cursor:pointer; }
+        .sp-settings-resolution-value{ min-width:100px; text-align:center; padding:6px 8px; border:2px solid #4a2808; background:#1a0c04; border-radius:4px; font-family:'Press Start 2P',monospace; font-size:8px; color:#f0d080; }
+        .sp-settings-card{ display:flex; flex-direction:column; gap:8px; padding:10px; background:#1a0c04; border:2px solid #4a2808; border-radius:4px; }
+        .sp-settings-card-row{ display:flex; align-items:center; justify-content:space-between; gap:10px; }
+        .sp-settings-toggle-row{ padding:8px 10px; border:2px solid #4a2808; border-radius:4px; background:#1a0c04; }
+        .sp-settings-label{ font-family:'VT323',monospace; font-size:17px; color:#f0e0c0; }
+        .sp-settings-value{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0d080; }
+        .sp-settings-toggle-btn{ position:relative; width:52px; height:28px; border:2px solid #754018; border-radius:3px; background:#1a0c04; cursor:pointer; padding:0; box-shadow:inset 0 0 0 1px rgba(232,160,48,0.08),0 2px 0 #100702; transition:background 0.15s,box-shadow 0.15s,border-color 0.15s; flex-shrink:0; overflow:hidden; }
+        .sp-settings-toggle-btn:hover{ border-color:#c87828; box-shadow:inset 0 0 0 1px rgba(232,160,48,0.2),0 2px 0 #100702; }
+        .sp-settings-toggle-btn-on{ background:#6a3212; border-color:#e8a030; box-shadow:inset 0 0 0 1px rgba(255,220,150,0.16),0 2px 0 #100702; }
+        .sp-settings-toggle-track{ position:absolute; inset:4px; border-radius:1px; background:#0f0803; pointer-events:none; }
+        .sp-settings-toggle-btn-on .sp-settings-toggle-track{ background:#a95418; }
+        .sp-settings-toggle-knob{ position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:1px; background:#8e5a32; border:2px solid #5e3215; box-shadow:2px 2px 0 rgba(0,0,0,0.32); transition:transform 0.15s ease,background 0.15s ease,border-color 0.15s ease; z-index:2; }
+        .sp-settings-toggle-btn-on .sp-settings-toggle-knob{ background:#f4d184; border-color:#8a4b12; }
+        .sp-settings-toggle-btn-on .sp-settings-toggle-knob{ transform:translateX(24px); }
+        .sp-settings-eq{ display:flex; align-items:flex-end; gap:4px; justify-content:center; padding-top:4px; }
+        .sp-settings-eq-bar{ width:5px; border-radius:3px 3px 0 0; background:linear-gradient(180deg,#f0d080,#a25b18); }
+        .sp-settings-binding-list{ display:flex; flex-direction:column; gap:8px; }
+        .sp-settings-binding-row{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; background:#1a0c04; border:2px solid #4a2808; border-radius:4px; }
+        .sp-settings-binding-pill{ padding:4px 10px; border:2px solid #6a3810; border-radius:4px; background:#2a1608; font-family:'Press Start 2P',monospace; font-size:8px; color:#f0d080; }
+        .sp-volume-slider{ width:100%; accent-color:#e8a030; cursor:pointer; }
+        .sp-settings-actions{ display:flex; justify-content:center; gap:10px; margin-top:4px; }
+        .sp-settings-btn{ padding:8px 16px; background:#3d2010; border:2px solid #e8a030; border-radius:4px; color:#f0e0c0; font-family:'Press Start 2P',monospace; font-size:8px; cursor:pointer; }
+        .sp-settings-btn:hover{ background:#4e2c18; }
+        .sp-settings-more-page{ min-height:220px; }
+        .sp-settings-more-actions{ display:flex; flex-direction:column; gap:10px; margin-top:4px; }
+        .sp-settings-action-btn{ display:flex; align-items:center; gap:12px; width:100%; padding:13px 14px; text-align:left; background:#1a0c04; border:2px solid #6a3810; border-radius:4px; color:#f0e0c0; cursor:pointer; box-shadow:0 2px 0 #100702; transition:background 0.15s,border-color 0.15s,transform 0.1s; }
+        .sp-settings-action-btn:hover{ background:#3d2010; border-color:#e8a030; }
+        .sp-settings-action-btn:active{ transform:translateY(2px); box-shadow:none; }
+        .sp-settings-action-danger{ border-color:#754018; }
+        .sp-settings-action-icon{ display:flex; align-items:center; justify-content:center; width:34px; height:34px; flex-shrink:0; border:2px solid #a25b18; background:#2a1608; color:#f0d080; font-family:'Press Start 2P',monospace; font-size:12px; }
+        .sp-settings-action-copy{ display:flex; flex-direction:column; gap:4px; }
+        .sp-settings-action-copy strong{ font-family:'VT323',monospace; font-size:21px; font-weight:400; line-height:1; }
+        .sp-settings-action-copy small{ font-family:'VT323',monospace; font-size:15px; line-height:1; color:#a07858; }
+        .sp-store-panel{ padding:24px 28px; display:flex; flex-direction:column; gap:12px; min-width:380px; max-width:440px; max-height:85vh; overflow-y:auto; }
+        .sp-store-balance{ font-family:'VT323',monospace; font-size:19px; color:#f0d080; text-align:center; }
+        .sp-store-grid{ display:flex; flex-direction:column; gap:8px; }
+        .sp-store-item{ display:flex; align-items:center; gap:12px; padding:10px 12px; background:#1a0c04; border:2px solid #4a2808; border-radius:4px; transition:border-color 0.15s; }
+        .sp-store-item:hover{ border-color:#c87828; }
+        .sp-store-owned{ border-color:#508030!important; opacity:0.7; }
+        .sp-store-icon{ font-size:26px; flex-shrink:0; }
+        .sp-store-info{ flex:1; }
+        .sp-store-name{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0e0c0; margin-bottom:4px; }
+        .sp-store-desc{ font-family:'VT323',monospace; font-size:15px; color:#a07858; }
+        .sp-store-buy{ font-family:'Press Start 2P',monospace; font-size:8px; padding:7px 10px; background:#2a1608; border:2px solid #c87828; border-radius:3px; color:#f0d080; cursor:pointer; white-space:nowrap; flex-shrink:0; }
+        .sp-store-buy:hover:not(:disabled){ background:#4a2810; border-color:#e8a030; }
+        .sp-store-buy:disabled{ opacity:0.45; cursor:default; border-color:#4a2808; }
+        .sp-sleep-overlay{ position:absolute; inset:0; background:rgba(0,0,0,0.62); display:flex; align-items:center; justify-content:center; z-index:80; }
+        .sp-sleep-panel{ padding:28px 32px 24px; display:flex; flex-direction:column; gap:10px; min-width:240px; align-items:center; }
+        .sp-sleep-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0e0c0; letter-spacing:0.06em; margin-bottom:2px; }
+        .sp-sleep-subtitle{ font-family:'VT323',monospace; font-size:18px; color:#c8a070; margin-bottom:8px; }
+        .sp-sleep-btn{ width:100%; padding:10px 0; background:#1a0c04; border:2px solid #c87828; border-radius:4px; font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; cursor:pointer; transition:background 0.15s,border-color 0.15s; }
+        .sp-sleep-btn:hover{ background:#3a1c08; border-color:#e8a030; color:#ffe8b0; }
+        .sp-sleep-close{ margin-top:4px; padding:8px 18px; background:transparent; border:2px solid #6a3810; border-radius:4px; font-family:'Press Start 2P',monospace; font-size:8px; color:#a07050; cursor:pointer; }
+        .sp-sleep-close:hover{ border-color:#c87828; color:#f0e0c0; }
+      `}</style>
+    </div>
+  );
+}

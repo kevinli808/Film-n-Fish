@@ -492,7 +492,7 @@ function TitleLogo() {
             lineHeight: 1.2,
           }}
         >
-          FILM 'N FIN
+          FILM 'N FISH
         </h1>
       </div>
 
@@ -600,7 +600,7 @@ export default function App({ onResetProgress }: { onResetProgress?: () => void 
             letterSpacing: "0.15em",
           }}
         >
-          v0.1.0 &nbsp;·&nbsp; EARLY ACCESS
+          v1.0.0 &nbsp;·&nbsp; BETA
         </div>
 
         {/* Corner ornaments */}

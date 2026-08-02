@@ -1,9 +1,37 @@
+# Film 'n Fish
 
-# Film N Fin
-
-Film N Fin is a low-poly fishing and field-journal game built with React, Vite, and Three.js.
+Film 'n Fish is a low-poly fishing and field-journal game built with React, Vite, and Three.js.
 
 ## Patch Notes
+
+### v1.0.0 — 2026-08-02
+First major release of Film 'n Fish
+
+#### Added
+- First-person crosshair and first-person click targeting.
+- Left-click cancel for active fishing casts.
+- Basic movement using WASD. Movement is relative to the camera in third-person and relative to the crosshair in first-person. Movement is restricted to land and the dock.
+- Particles appear on the water to simulate fish movement before a bite and at random.
+- The fishing rod bobber now dips underwater when there is a bite and creates small ripples in the water.
+- Fishing line breaks when character is too far away from bobber.
+- Users are able to release fish while still earning coins.
+- Unstuck button added in "More..." options menu that resets the player position to a nearby area.
+- MORE TREES.
+
+#### Changed
+- Renamed game title branding to `FILM 'N FISH`.
+- First-person POV invert now only affects horizontal aim.
+- The default waiting time for a fish bite is lengthened to between 5 - 30s.
+- Film picture design modified.
+
+#### Fixed
+- First-person POV now allows for casting and interaction with the tent. 
+- Casting is only limited to the water area.
+- Stars are no longer visible during daytime.
+- Skybox no longer turns black when looking South in first-person. 
+- Lilypads can no longer spawn on land.
+
+
 
 ### v0.0.2 — 2026-08-01
 

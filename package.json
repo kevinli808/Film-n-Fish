@@ -1,7 +1,7 @@
 {
-  "name": "film-n-fin",
+  "name": "film-n-fish",
   "private": true,
-  "version": "0.0.2",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "build": "vite build",

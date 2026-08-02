@@ -1,4 +1,4 @@
-# Film N Fin Project Guidelines
+# Film 'n Fish Project Guidelines
 
 ## Code style
 

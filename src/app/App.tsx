@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import TitleScreenBridge from "./TitleScreenBridge";
@@ -11,17 +11,19 @@ type Phase = "idle"|"charging"|"casting"|"fishing"|"bite"|"reeling"|"caught"|"sn
 type Rarity = "common"|"rare"|"legendary";
 
 interface Creature { id:string; name:string; rarity:Rarity; flavor:string; weight:number }
-interface P3 { x:number; y:number; z:number; vx:number; vy:number; vz:number; life:number; maxLife:number; r:number; g:number; b:number; sz:number; type:string }
+interface P3 { x:number; y:number; z:number; vx:number; vy:number; vz:number; life:number; maxLife:number; r:number; g:number; b:number; sz:number; type:string; trailPhase?:number; trailCurv?:number; trailTargetX?:number; trailTargetZ?:number; }
 interface FT { wx:number; wy:number; wz:number; vy:number; text:string; color:string; life:number; maxLife:number; scale:number; sx:number; sy:number }
+interface ShootingStar { x:number; y:number; angle:number; length:number; speed:number; life:number; maxLife:number; }
 
 interface GS {
   phase:Phase; time:number;
   chargeLevel:number; chargeStartTime:number; castAnimT:number; bobberLanded:boolean;
   biteTimer:number; biteDelay:number; biteWindow:number;
-  reelMeter:number; reelTarget:number; reelTargetSize:number; reelHoldTime:number;
+  reelMeter:number; reelTarget:number; reelTargetSize:number; reelHoldTime:number; reelStallTime:number;
   currentCreature:Creature|null; currentSizeCm:number; creatureT:number;
   flashAlpha:number; shakeAmt:number; snapTriggered:boolean;
   particles:P3[]; floatTexts:FT[];
+  slash:{x:number;z:number;dir:number;life:number;maxLife:number}|null;
   mouseDown:boolean;
 }
 
@@ -272,10 +274,105 @@ function getDayState(t:number){
 
 // Character starts on the land clearing beside the dock, facing toward the pond.
 const ROD_TIP    = new THREE.Vector3(0.6, 3.5, -4.2);
-const CHAR_POS   = new THREE.Vector3(-2.2, -0.22, 3.0);
+const POND_SHAPE_POINTS:[number,number][] = [
+  [7,1.5],[7.5,-1],[6.5,-4],[5,-7.5],[2.5,-10.5],[0,-12.5],[-3,-13],
+  [-6,-12],[-8,-9.5],[-9,-6],[-8.5,-2.5],[-7,0],[-4.5,2],[-1,3],[3,3],[6,2],
+];
 const POND_MIN_X = -8, POND_MAX_X = 7, POND_MIN_Z = -12, POND_MAX_Z = 0;
 const SHORE_BOUNDS={minX:-8.2,maxX:7.6,minZ:-10.8,maxZ:5.4};
 const MAP_BOUNDS={minX:-30,maxX:30,minZ:-36,maxZ:12};
+const FISH_LINE_MAX_DISTANCE=28.0; // long enough to walk far from the pond before the line snaps
+function isDockArea(x:number,z:number,pad=0){
+  return x>=-1.45-pad && x<=1.45+pad && z>=-1.75-pad && z<=2.85+pad;
+}
+function pointInPolygon(x:number,z:number,poly:[number,number][]) {
+  const ptX=x;
+  const ptY=-z;
+  let inside=false;
+  for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+    const [xi,zi]=poly[i];
+    const [xj,zj]=poly[j];
+    const yi=-zi;
+    const yj=-zj;
+    const intersect = ((yi>ptY)!=(yj>ptY)) && (ptX < ((xj-xi)*(ptY-yi)/(yj-yi))+xi);
+    if(intersect) inside=!inside;
+  }
+  return inside;
+}
+function nearestPointOnSegment(px:number,py:number,x1:number,y1:number,x2:number,y2:number){
+  const dx=x2-x1;
+  const dy=y2-y1;
+  const l2=dx*dx+dy*dy;
+  if(l2===0) return {x:x1,y:y1};
+  const t=Math.max(0,Math.min(1,((px-x1)*dx+(py-y1)*dy)/l2));
+  return {x:x1+t*dx,y:y1+t*dy};
+}
+function distanceToPondBoundary(x:number,z:number){
+  const px=x;
+  const py=-z;
+  let best=Infinity;
+  for(let i=0,j=POND_SHAPE_POINTS.length-1;i<POND_SHAPE_POINTS.length;j=i++){
+    const [xi,zi]=POND_SHAPE_POINTS[i];
+    const [xj,zj]=POND_SHAPE_POINTS[j];
+    const a={x:xi,y:-zi};
+    const b={x:xj,y:-zj};
+    const nearest=nearestPointOnSegment(px,py,a.x,a.y,b.x,b.y);
+    const dx=px-nearest.x;
+    const dy=py-nearest.y;
+    best=Math.min(best,Math.hypot(dx,dy));
+  }
+  return best;
+}
+function clampToPond(x:number,z:number){
+  if(pointInPolygon(x,z,POND_SHAPE_POINTS)) return {x,z};
+  const px=x;
+  const py=-z;
+  let best={x:0,y:0,dist:Infinity};
+  for(let i=0,j=POND_SHAPE_POINTS.length-1;i<POND_SHAPE_POINTS.length;j=i++){
+    const [xi,zi]=POND_SHAPE_POINTS[i];
+    const [xj,zj]=POND_SHAPE_POINTS[j];
+    const a={x:xi,y:-zi};
+    const b={x:xj,y:-zj};
+    const nearest=nearestPointOnSegment(px,py,a.x,a.y,b.x,b.y);
+    const dx=px-nearest.x;
+    const dy=py-nearest.y;
+    const dist=dx*dx+dy*dy;
+    if(dist<best.dist){ best={x:nearest.x,y:nearest.y,dist}; }
+  }
+  return {x:best.x, z:-best.y};
+}
+function clampToWater(x:number,z:number){
+  const target=pointInPolygon(x,z,POND_SHAPE_POINTS)?{x,z}:clampToPond(x,z);
+  const margin=0.6;
+  const distToEdge=distanceToPondBoundary(target.x,target.z);
+  if(distToEdge>=margin) return target;
+  const centerX=0;
+  const centerZ=-5;
+  const dx=target.x-centerX;
+  const dz=target.z-centerZ;
+  const len=Math.hypot(dx,dz);
+  if(len<0.0001) return target;
+  const move=margin-distToEdge;
+  return {x:target.x - dx/len*move, z:target.z - dz/len*move};
+}
+function getTerrainHeight(x:number,z:number){
+  const PCX=0, PCZ=-6, PRX=9.2, PRZ=7.2;
+  const ex=(x-PCX)/PRX, ez=(z-PCZ)/PRZ;
+  const eld=Math.sqrt(ex*ex+ez*ez);
+  const base=Math.sin(x*0.21)*0.9+Math.cos(z*0.17)*0.7+Math.sin(x*0.48+z*0.35)*0.35;
+  let y:number;
+  if(eld<1.0){
+    y=-0.08;
+  } else if(eld<1.38){
+    const t=Math.max(0,Math.min(1,(eld-1.0)/0.38));
+    const te=t*t*(3-2*t);
+    y=-0.08*(1-te)+base*te;
+  } else {
+    y=base;
+  }
+  return y;
+}
+const CHAR_POS   = new THREE.Vector3(-2.2, getTerrainHeight(-2.2,3.0)-0.22, 3.0);
 
 // ══════════════════════════════════════════════════════════════
 // THREE.JS SCENE BUILDER
@@ -284,10 +381,13 @@ const MAP_BOUNDS={minX:-30,maxX:30,minZ:-36,maxZ:12};
 type SceneObjects = ReturnType<typeof buildScene>;
 
 // Pond shape (pondPts) spans x≈-9..7, z≈-13..3 → centre ~(0,-5), rx≈9, rz≈8
-function inPondXZ(x:number,z:number,pad=0){ return (x/(9+pad))**2+((z+5)/(8+pad))**2<1; }
-function onLand(x:number,z:number,pad=2){ return !inPondXZ(x,z,pad); }
+function inPondXZ(x:number,z:number,pad=0){
+  if(pad===0) return pointInPolygon(x,z,POND_SHAPE_POINTS);
+  return (x/(9+pad))**2+((z+5)/(8+pad))**2<1;
+}
+function onLand(x:number,z:number,pad=2){ return !inPondXZ(x,z,pad) || isDockArea(x,z,pad); }
 function isShoreArea(x:number,z:number,pad=0.35){
-  if(inPondXZ(x,z,pad)) return false;
+  if(inPondXZ(x,z,pad) && !isDockArea(x,z,pad)) return false;
   return x>=SHORE_BOUNDS.minX && x<=SHORE_BOUNDS.maxX && z>=SHORE_BOUNDS.minZ && z<=SHORE_BOUNDS.maxZ;
 }
 function clampToShore(x:number,z:number){
@@ -301,6 +401,27 @@ function clampToMap(x:number,z:number){
     x:Math.max(MAP_BOUNDS.minX,Math.min(MAP_BOUNDS.maxX,x)),
     z:Math.max(MAP_BOUNDS.minZ,Math.min(MAP_BOUNDS.maxZ,z)),
   };
+}
+
+function normalizeAngle(angle:number){
+  return Math.atan2(Math.sin(angle),Math.cos(angle));
+}
+
+function findNearbySafeSpot(x:number,z:number){
+  const maxRadius = 10;
+  const steps = 16;
+  for(let radius=1; radius<=maxRadius; radius += 1){
+    for(let i=0; i<steps; i++){
+      const angle = (Math.PI * 2 * i) / steps;
+      const candidateX = x + Math.cos(angle) * radius;
+      const candidateZ = z + Math.sin(angle) * radius;
+      const clamped = clampToMap(candidateX, candidateZ);
+      if(onLand(clamped.x, clamped.z, 0.35)){
+        return clamped;
+      }
+    }
+  }
+  return {x,z};
 }
 
 function buildScene(container:HTMLDivElement) {
@@ -496,6 +617,13 @@ function buildScene(container:HTMLDivElement) {
   [[-5,-14],[-3,-15],[0,-16],[3,-15],[5,-14],[-7,-13],[6,-13],[-2,-17],[2,-17],[-4,-16],[4,-16]].forEach(([x,z])=>{
     if(onLand(x,z,1)) scene.add(makePine(x,z,5+Math.random()*3.5,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
   });
+  // Additional field trees away from the mountain ridge
+  for(let i=0;i<24;i++){
+    const x=(Math.random()-0.5)*36;
+    const z=12+Math.random()*14;
+    const height=2.8+Math.random()*3.2;
+    if(onLand(x,z,0.8)) scene.add(makePine(x,z,height,0.02*(Math.random()-0.5),Math.random()*Math.PI*2));
+  }
   // Sparse trees along ridges and farther away from shore
   for(let i=0;i<14;i++){
     const x=(Math.random()-0.5)*28, z=-12-Math.random()*8;
@@ -561,10 +689,7 @@ function buildScene(container:HTMLDivElement) {
   }
 
   // ── Pond bed ──────────────────────────────────────────────
-  const pondPts:THREE.Vector2[]=[
-    [7,1.5],[7.5,-1],[6.5,-4],[5,-7.5],[2.5,-10.5],[0,-12.5],[-3,-13],
-    [-6,-12],[-8,-9.5],[-9,-6],[-8.5,-2.5],[-7,0],[-4.5,2],[-1,3],[3,3],[6,2],
-  ].map(([px,pz])=>new THREE.Vector2(px,-pz));
+  const pondPts:THREE.Vector2[]=POND_SHAPE_POINTS.map(([px,pz])=>new THREE.Vector2(px,-pz));
   const pondShape=new THREE.Shape(); pondShape.splineThru(pondPts);
   const bedGeo=new THREE.ShapeGeometry(pondShape,40); bedGeo.rotateX(-Math.PI/2);
   const bedMesh=new THREE.Mesh(bedGeo,fm(0x14221a)); bedMesh.position.y=-1.4; scene.add(bedMesh);
@@ -624,20 +749,37 @@ function buildScene(container:HTMLDivElement) {
 
   // Lily pads (stay on surface)
   const lilyMat=fm(0x265a20);
-  [[-2,-4],[3,-3.5],[-4,-6],[2,-7.5],[-1,-9.5],[4,-5],[5,-8],[-5,-5],[0,-11],[3,-10]].forEach(([lx,lz],i)=>{
-    const lily=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.5,0.04,14),lilyMat);
-    lily.position.set(lx,0.09,lz); scene.add(lily);
-    if(i%2===0){
-      const fl=new THREE.Mesh(new THREE.ConeGeometry(0.1,0.18,6),fm([0xff99aa,0xffdd44,0xfff0c0][i%3]));
-      fl.position.set(lx,0.22,lz); scene.add(fl);
+  const isPointInPondShape=(x:number,z:number,pad=0.16)=>{
+    const pt=new THREE.Vector2(x,-z);
+    let inside=false;
+    for(let i=0,j=pondPts.length-1;i<pondPts.length;j=i++){ 
+      const xi=pondPts[i].x, yi=pondPts[i].y;
+      const xj=pondPts[j].x, yj=pondPts[j].y;
+      const intersect=((yi>pt.y)!==(yj>pt.y)) && (pt.x < ((xj-xi)*(pt.y-yi)/(yj-yi))+xi);
+      if(intersect) inside=!inside;
     }
-  });
+    return inside && inPondXZ(x,z,pad);
+  };
+  [[-2,-4],[3,-3.5],[-4,-6],[2,-7.5],[-1,-9.5],[4,-5],[5,-8],[-5,-5],[0,-11],[3,-10]]
+    .filter(([lx,lz])=>isPointInPondShape(lx,lz,0.2))
+    .forEach(([lx,lz],i)=>{
+      const lily=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.5,0.04,14),lilyMat);
+      lily.position.set(lx,0.09,lz); scene.add(lily);
+      if(i%2===0){
+        const fl=new THREE.Mesh(new THREE.ConeGeometry(0.1,0.18,6),fm([0xff99aa,0xffdd44,0xfff0c0][i%3]));
+        fl.position.set(lx,0.22,lz); scene.add(fl);
+      }
+    });
 
   // Ripple rings
   const rippleRings=[0,1,2].map(()=>{
     const ring=new THREE.Mesh(new THREE.RingGeometry(0.06,0.2,32),new THREE.MeshBasicMaterial({color:0x80b8e0,transparent:true,opacity:0,side:THREE.DoubleSide,depthWrite:false}));
     ring.rotation.x=-Math.PI/2; ring.visible=false; scene.add(ring); return ring;
   });
+
+  const splashSlashGeo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]);
+  const splashSlash=new THREE.Line(splashSlashGeo,new THREE.LineBasicMaterial({color:0xdef8ff,transparent:true,opacity:0.0,linewidth:3,depthWrite:false}));
+  splashSlash.visible=false; scene.add(splashSlash);
 
   // ── Dock ──────────────────────────────────────────────────
   const plankMat=fm(0x9a7248), postMat=fm(0x6b4c2e);
@@ -657,7 +799,8 @@ function buildScene(container:HTMLDivElement) {
 
   // ── Character — rotation.y=PI faces toward pond (-Z) ──────
   const char=new THREE.Group();
-  const addPart=(w:number,h:number,d:number,c:number,px:number,py:number,pz:number,rx=0,ry=0,rz=0,parent:THREE.Object3D=char)=>{
+  const bodyRoot=new THREE.Group(); bodyRoot.name="bodyRoot"; char.add(bodyRoot);
+  const addPart=(w:number,h:number,d:number,c:number,px:number,py:number,pz:number,rx=0,ry=0,rz=0,parent:THREE.Object3D=bodyRoot)=>{
     const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),fm(c));
     m.position.set(px,py,pz); m.rotation.set(rx,ry,rz); m.castShadow=true; parent.add(m); return m;
   };
@@ -675,12 +818,14 @@ function buildScene(container:HTMLDivElement) {
   const rightLegRoot=new THREE.Group(); rightLegRoot.position.set(0.2,0.82,0); rightLegRoot.name="rightLegRoot"; char.add(rightLegRoot);
   addPart(0.21,0.58,0.21,0x28283a,0,0.24,0,0,0,0,rightLegRoot);
   addPart(0.22,0.18,0.32,0x1a1208,0,-0.25,0.12,0,0,0,rightLegRoot);
-  // Arms
-  addPart(0.22,0.6,0.22,0x3a5878,0.5,1.62,0,0.18,0,-0.32);
-  addPart(0.22,0.5,0.22,0x3a5878,-0.5,1.42,0);
+  // Arms swing in opposite phase to the legs.
+  const leftArmRoot=new THREE.Group(); leftArmRoot.position.set(0.5,1.62,0); leftArmRoot.name="leftArmRoot"; bodyRoot.add(leftArmRoot);
+  addPart(0.22,0.6,0.22,0x3a5878,0,0.24,0,0.18,0,-0.32,leftArmRoot);
+  const rightArmRoot=new THREE.Group(); rightArmRoot.position.set(-0.5,1.42,0); rightArmRoot.name="rightArmRoot"; bodyRoot.add(rightArmRoot);
+  addPart(0.22,0.5,0.22,0x3a5878,0,0.24,0,0,0,0,rightArmRoot);
   // Fishing rod — in char local space: extends +Z in local (= -Z world after rotation = toward pond)
   const rod=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.038,2.8,5),fm(0x8a6028));
-  rod.position.set(0.55,2.58,0.4); rod.rotation.set(0.22,0,-0.18); rod.castShadow=true; char.add(rod);
+  rod.position.set(0.55,2.58,0.4); rod.rotation.set(0.22,0,-0.18); rod.castShadow=true; bodyRoot.add(rod);
   char.position.copy(CHAR_POS);
   char.rotation.y=Math.PI; // now faces -Z = toward pond
   scene.add(char);
@@ -707,9 +852,9 @@ function buildScene(container:HTMLDivElement) {
   }
   const fireMat=new THREE.MeshBasicMaterial({color:0xff6a0a});
   const fireMat2=new THREE.MeshBasicMaterial({color:0xffe048});
-  const fireOuter=new THREE.Mesh(new THREE.ConeGeometry(0.28,0.7,8),fireMat);
+  const fireOuter=new THREE.Mesh(new THREE.CylinderGeometry(0.16,0.24,0.4,10),fireMat);
   fireOuter.position.y=0.42; campfire.add(fireOuter);
-  const fireInner=new THREE.Mesh(new THREE.ConeGeometry(0.14,0.52,6),fireMat2);
+  const fireInner=new THREE.Mesh(new THREE.CylinderGeometry(0.09,0.16,0.28,10),fireMat2);
   fireInner.position.y=0.44; campfire.add(fireInner);
   const campLight=new THREE.PointLight(0xff5c14,6,13);
   campLight.position.y=0.95; campfire.add(campLight);
@@ -793,10 +938,10 @@ function buildScene(container:HTMLDivElement) {
     signCtx.lineWidth=8;
     signCtx.strokeRect(20,20,472,216);
     signCtx.fillStyle="#f7e6b0";
-    signCtx.font="bold 56px 'Press Start 2P', monospace";
+    signCtx.font="bold 44px 'Press Start 2P', monospace";
     signCtx.textAlign="center";
     signCtx.textBaseline="middle";
-    signCtx.fillText("FILM 'N FIN",256,128);
+    signCtx.fillText("FILM 'N FISH",256,128);
   }
   const signTexture=new THREE.CanvasTexture(signCanvas);
   signTexture.needsUpdate=true;
@@ -848,7 +993,8 @@ function buildScene(container:HTMLDivElement) {
     const g=new THREE.Group();
     for(let fi=0;fi<6;fi++){
       const blade=new THREE.Mesh(new THREE.ConeGeometry(0.3*scale,0.9*scale,5,1),fm(fi%2===0?0x2a5c18:0x1e4812));
-      blade.position.y=0.28*scale; blade.rotation.set(Math.PI*0.38,fi/6*Math.PI*2,0);
+      blade.position.y=0.28*scale;
+      blade.rotation.set(0, fi/6*Math.PI*2, 0);
       g.add(blade);
     }
     g.position.set(fx,0,fz); scene.add(g);
@@ -933,6 +1079,7 @@ function buildScene(container:HTMLDivElement) {
     ambientLight,sun,hemiLight,
     charGroup:char,charShadow:contactShadow,tentG,
     campfire,fireOuter,fireInner,campLight,lanternLight,fishShadows,castPlane,raycaster,easterEggTarget,
+    splashSlash,
   };
 }
 
@@ -1012,7 +1159,7 @@ function PolaroidCard({photoUrl,creature,sizeCm,rotation,onDone}:{photoUrl:strin
 // feedback, particle effects, and the temporary text messages that appear in the world.
 
 function initGS():GS {
-  return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:3,biteWindow:0,reelMeter:0.5,reelTarget:0.5,reelTargetSize:0.22,reelHoldTime:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],mouseDown:false};
+  return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:5,biteWindow:0,reelMeter:0.5,reelTarget:0.5,reelTargetSize:0.22,reelHoldTime:0,reelStallTime:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],slash:null,mouseDown:false};
 }
 
 const STICKER_PALETTE=["🌿","⭐","🍂","🌸","💫","🐚","🌊","✨","🍀","🎋"];
@@ -1029,6 +1176,7 @@ interface SavedGame{photos:JournalPhoto[]; fishCoins:number; ownedItems:string[]
 
 export default function App() {
   const containerRef=useRef<HTMLDivElement>(null);
+  const rootRef=useRef<HTMLDivElement>(null);
   const threeRef=useRef<SceneObjects|null>(null);
   const gsRef=useRef<GS>(initGS());
   const audioRef=useRef<ReturnType<typeof mkAudio>|null>(null);
@@ -1037,7 +1185,25 @@ export default function App() {
   const audioInited=useRef(false);
   const skyRef=useRef<HTMLDivElement>(null);
   const starsRef=useRef<HTMLDivElement>(null);
+  const shootingStarsContainerRef=useRef<HTMLDivElement>(null);
+  const shootingStarsRef=useRef<ShootingStar[]>([]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    (window as any).__filmNFinDebug = {
+      get gs() { return gsRef.current; },
+      get moveKeys() { return moveKeysRef.current; },
+      get moveVel() { return moveVelRef.current; },
+      get phase() { return gsRef.current.phase; },
+      get firstPerson() { return firstPersonMode; },
+      get pointerLock() { return fpPointerLockedRef.current; },
+      charPos: () => ({ x: CHAR_POS.x, y: CHAR_POS.y, z: CHAR_POS.z }),
+      charLerp: () => ({ x: charLerpRef.current.x, y: charLerpRef.current.y, z: charLerpRef.current.z }),
+      charTarget: () => ({ x: charTargetRef.current.x, y: charTargetRef.current.y, z: charTargetRef.current.z }),
+    };
+  }, []);
   const compassDialRef=useRef<HTMLDivElement>(null);
+  const compassHeadingRef=useRef(0);
+  const skyYawRef=useRef(0);
   // Start near dusk so we begin at night: 0=midnight, 0.5=noon, 0.75=sunset
   const dayTimeRef=useRef(0.88);
   // Character smooth movement target (lerp in render3D)
@@ -1053,6 +1219,10 @@ export default function App() {
   const moveKeysRef=useRef({forward:false,back:false,left:false,right:false});
   const sprintRef=useRef(false);
   const moveVelRef=useRef(new THREE.Vector3(0,0,0));
+
+  const clearMovementInputs=useCallback(()=>{
+    moveKeysRef.current={forward:false,back:false,left:false,right:false};
+  },[]);
   const bobberPos=useRef(new THREE.Vector3(0,0,-5));
   const castTarget=useRef(new THREE.Vector3(0,0,-5));
   const scaledCastTarget=useRef(new THREE.Vector3(0,0,-5));
@@ -1144,6 +1314,47 @@ export default function App() {
     }
   },[]);
 
+  const spawnFishTrail=useCallback((sx:number,sz:number,tx:number,tz:number,willBite:boolean)=>{
+    const gs=gsRef.current;
+    const dx=tx-sx, dz=tz-sz;
+    const dist=Math.max(0.001,Math.hypot(dx,dz));
+    const perpX=-dz/dist;
+    const perpZ=dx/dist;
+    const midX=sx+dx*0.5 + perpX*(dist*0.18)*(Math.random()<0.5?1:-1);
+    const midZ=sz+dz*0.5 + perpZ*(dist*0.18)*(Math.random()<0.5?1:-1);
+    const count=willBite?12:10;
+    for(let i=0;i<count;i++){
+      const t=i/(count-1);
+      const curveT = Math.max(0, Math.min(1, t + (Math.random()-0.5)*0.08));
+      const inv=1-curveT;
+      const px = inv*inv*sx + 2*inv*curveT*midX + curveT*curveT*tx;
+      const pz = inv*inv*sz + 2*inv*curveT*midZ + curveT*curveT*tz;
+      const dvx = 2*inv*(midX-sx) + 2*curveT*(tx-midX);
+      const dvz = 2*inv*(midZ-sz) + 2*curveT*(tz-midZ);
+      const speed = willBite ? 0.18 + Math.random()*0.08 : 0.08 + Math.random()*0.08;
+      const len=Math.max(0.001,Math.hypot(dvx,dvz));
+      const vx = dvx/len*speed + (Math.random()-0.5)*0.02;
+      const vz = dvz/len*speed + (Math.random()-0.5)*0.02;
+      const life = willBite ? 1.4 + Math.random()*0.55 : 0.9 + Math.random()*0.45;
+      gs.particles.push({
+        x:px,
+        y:0.02 + Math.random()*0.04,
+        z:pz,
+        vx,vz,vy:Math.random()*0.02,
+        life,maxLife:life,
+        r:willBite?0.85:0.65,
+        g:willBite?0.95:0.75,
+        b:1,
+        sz:willBite?0.06+Math.random()*0.05:0.045+Math.random()*0.04,
+        type:"fishTrail",
+        trailPhase:Math.random()*Math.PI*2,
+        trailCurv:(Math.random()<0.5?1:-1)*(0.10+Math.random()*0.08),
+        trailTargetX:tx,
+        trailTargetZ:tz,
+      });
+    }
+  },[]);
+
   const addFloatText=useCallback((wx:number,wy:number,wz:number,text:string,color:string)=>{
     const gs=gsRef.current;
     const {x,y}=project3D(new THREE.Vector3(wx,wy,wz));
@@ -1183,14 +1394,15 @@ export default function App() {
     const maxDist=Math.max(1.5,rawLen);
     const chargedDist=1.5+(maxDist-1.5)*Math.max(0.08,gs.chargeLevel);
     const result=origin.add(dir.multiplyScalar(chargedDist));
-    result.x=Math.max(POND_MIN_X,Math.min(POND_MAX_X,result.x));
-    result.z=Math.max(POND_MIN_Z,Math.min(POND_MAX_Z,result.z));
+    const clamped=clampToWater(result.x,result.z);
+    result.x=clamped.x;
+    result.z=clamped.z;
     result.y=0;
     return result;
   },[]);
 
   const applyFpLookDelta=useCallback((deltaX:number,deltaY:number)=>{
-    const yawDelta=settings.invertLook ? -deltaX : deltaX;
+    const yawDelta=deltaX;
     const pitchDelta=settings.invertLook ? -deltaY : deltaY;
     fpLookYawRef.current += yawDelta * 0.0035 * settings.cameraSensitivity * 2;
     fpLookPitchRef.current += pitchDelta * -0.0028 * settings.cameraSensitivity * 2;
@@ -1221,13 +1433,36 @@ export default function App() {
         if(firstPersonMode){
           moveDir.set(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0),fpLookYawRef.current);
         } else {
-          const camDir=new THREE.Vector3();
-          sc.camera.getWorldDirection(camDir);
-          camDir.y=0;
-          if(camDir.lengthSq()<0.0001){ camDir.set(0,0,-1); }
-          else { camDir.normalize(); }
-          moveDir.copy(camDir);
+          const orbitDir=new THREE.Vector3().subVectors(sc.controls.target, sc.camera.position).setY(0);
+          if(orbitDir.lengthSq()>0.0001){
+            moveDir.copy(orbitDir.normalize());
+          } else {
+            const camDir=new THREE.Vector3();
+            sc.camera.getWorldDirection(camDir);
+            camDir.y=0;
+            if(camDir.lengthSq()>0.0001){
+              moveDir.copy(camDir.normalize());
+            } else {
+              moveDir.set(0,0,-1);
+            }
+          }
         }
+      }
+
+      if (typeof window !== "undefined") {
+        const win = window as any;
+        win.__filmNFinDebug = win.__filmNFinDebug || {};
+        win.__filmNFinDebug.lastUpdate = {
+          canMove,
+          keys: { ...keys },
+          inputForward,
+          inputSide,
+          inputLen,
+          moveDir: { x: moveDir.x, y: moveDir.y, z: moveDir.z },
+          moveVel: { x: moveVelRef.current.x, y: moveVelRef.current.y, z: moveVelRef.current.z },
+          firstPersonMode,
+          sceneReady: !!sc,
+        };
       }
 
       if(inputLen>0){
@@ -1238,6 +1473,18 @@ export default function App() {
         const desiredSpeed=sprintRef.current?6.6:4.4;
         moveVelRef.current.x+=(desiredVx*desiredSpeed-moveVelRef.current.x)*Math.min(1,dt*13);
         moveVelRef.current.z+=(desiredVz*desiredSpeed-moveVelRef.current.z)*Math.min(1,dt*13);
+        charFacingYawRef.current=Math.atan2(desiredVx,desiredVz);
+        if (typeof window !== "undefined") {
+          const win = window as any;
+          win.__filmNFinDebug = win.__filmNFinDebug || {};
+          win.__filmNFinDebug.lastMoveCalc = {
+            desiredVx,
+            desiredVz,
+            desiredSpeed,
+            moveVel: { x: moveVelRef.current.x, y: moveVelRef.current.y, z: moveVelRef.current.z },
+            charFacingYaw: charFacingYawRef.current,
+          };
+        }
       } else if(moveTargetActiveRef.current){
         const dx=target.x-CHAR_POS.x;
         const dz=target.z-CHAR_POS.z;
@@ -1262,17 +1509,53 @@ export default function App() {
 
       const nextX=CHAR_POS.x+moveVelRef.current.x*dt;
       const nextZ=CHAR_POS.z+moveVelRef.current.z*dt;
-      if(inPondXZ(nextX,nextZ,0.35)){
+      const clamped=clampToMap(nextX,nextZ);
+      const currentOnLand=onLand(CHAR_POS.x,CHAR_POS.z,0);
+      const canEnterWater=onLand(clamped.x,clamped.z,0.45) || (currentOnLand && onLand(clamped.x,clamped.z,0));
+      if (typeof window !== "undefined") {
+        const win = window as any;
+        win.__filmNFinDebug = win.__filmNFinDebug || {};
+        win.__filmNFinDebug.movementTest = {
+          nextX,
+          nextZ,
+          clamped,
+          canEnterWater,
+          currentOnLand,
+          inPondAtNext: !onLand(nextX,nextZ,0),
+          onLandAtCurrent: onLand(CHAR_POS.x,CHAR_POS.z,0.45),
+          onLandAtCurrentNoPad: currentOnLand,
+          charPos: { x: CHAR_POS.x, y: CHAR_POS.y, z: CHAR_POS.z },
+        };
+      }
+      if(clamped.x!==nextX || clamped.z!==nextZ || !canEnterWater){
         moveVelRef.current.x=0;
         moveVelRef.current.z=0;
       } else {
-      const clamped=clampToMap(nextX,nextZ);
-      if(clamped.x!==nextX) moveVelRef.current.x=0;
-      if(clamped.z!==nextZ) moveVelRef.current.z=0;
-      CHAR_POS.x=clamped.x;
-      CHAR_POS.z=clamped.z;
+        CHAR_POS.x=clamped.x;
+        CHAR_POS.z=clamped.z;
       }
+      CHAR_POS.y=getTerrainHeight(CHAR_POS.x,CHAR_POS.z)-0.22;
       ROD_TIP.set(CHAR_POS.x+0.6,CHAR_POS.y+3.18,CHAR_POS.z-0.5);
+    }
+
+    if(["fishing","bite","reeling"].includes(gs.phase)){
+      const lineLength=ROD_TIP.distanceTo(bobberPos.current);
+      if(lineLength>FISH_LINE_MAX_DISTANCE){
+        gs.phase="idle";
+        gs.bobberLanded=false;
+        gs.currentCreature=null;
+        gs.currentSizeCm=0;
+        gs.reelMeter=0.5;
+        gs.reelTarget=0.5;
+        gs.reelTargetSize=0.22;
+        gs.reelHoldTime=0;
+        setViewCreature(null);
+        setViewSize(0);
+        setUiPhase("idle");
+        setBiteScreenPos(null);
+        addFloatText(CHAR_POS.x,CHAR_POS.y+3.0,CHAR_POS.z,"Line snapped!","#ff7070");
+        audioRef.current?.playMiss();
+      }
     }
 
     // Ambient particles
@@ -1291,6 +1574,26 @@ export default function App() {
     gs.particles=gs.particles.filter(p=>{
       p.x+=p.vx*dt*60; p.y+=p.vy*dt*60; p.z+=p.vz*dt*60;
       if(p.type==="splash"||p.type==="spark") p.vy-=0.07*dt*60;
+      if(p.type==="fishTrail"){
+        p.vy*=0.92;
+        if(typeof p.trailPhase!=="undefined" && typeof p.trailCurv!=="undefined"){
+          p.trailPhase += dt*0.75;
+          const sway = Math.sin(p.trailPhase)*p.trailCurv;
+          const tx = p.trailTargetX ?? p.x;
+          const tz = p.trailTargetZ ?? p.z;
+          const dirX = tx - p.x;
+          const dirZ = tz - p.z;
+          const len = Math.max(0.001, Math.hypot(dirX,dirZ));
+          p.vx += dirX/len * 0.003 + (-dirZ/len) * sway * 0.08;
+          p.vz += dirZ/len * 0.003 + (dirX/len) * sway * 0.08;
+        } else {
+          p.vx += (Math.random()-0.5)*0.005;
+          p.vz += (Math.random()-0.5)*0.005;
+        }
+        p.vx *= 0.92;
+        p.vz *= 0.92;
+        p.y = Math.max(0.02, Math.min(0.12, p.y + (Math.random()-0.5)*0.001));
+      }
       if(p.type==="pollen"){ p.vx+=Math.sin(gs.time*1.7+p.z*0.1)*0.012; }
       if(p.type==="firefly"){ p.vx+=Math.sin(gs.time*1.3+p.z*0.06)*0.018; p.vy+=Math.cos(gs.time+p.x*0.05)*0.012; }
       p.life-=dt; return p.life>0&&p.y>-3;
@@ -1313,8 +1616,9 @@ export default function App() {
         bobberPos.current.y=ROD_TIP.y*(1-ease)+scaledCastTarget.current.y*ease+Math.sin(p*Math.PI)*3.5*gs.chargeLevel;
         if(p>=1){
           gs.phase="fishing"; gs.bobberLanded=true;
-          gs.biteDelay=2.2+Math.random()*4; gs.biteTimer=0;
+          gs.biteDelay=5 + Math.random()*25; gs.biteTimer=0;
           bobberPos.current.copy(scaledCastTarget.current);
+          gs.slash={x:scaledCastTarget.current.x,z:scaledCastTarget.current.z,dir:Math.random()*Math.PI*2,life:0.22,maxLife:0.22};
           spawnSplash3D(scaledCastTarget.current.x,scaledCastTarget.current.z,16);
           audioRef.current?.playSplash(); setUiPhase("fishing");
         }
@@ -1325,6 +1629,17 @@ export default function App() {
         if(Math.random()<dt*1.8){
           gs.particles.push({x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
         }
+        const timeUntilBite = gs.biteDelay - gs.biteTimer;
+        if(timeUntilBite < 2.2 && Math.random() < dt*1.6){
+          const angle = Math.random()*Math.PI*2;
+          const radius = 2.2 + Math.random()*3.2;
+          const sx = bobberPos.current.x + Math.cos(angle)*radius;
+          const sz = bobberPos.current.z + Math.sin(angle)*radius;
+          if(inPondXZ(sx,sz,0.3)){
+            const willBite = Math.random() < 0.5 || timeUntilBite < 1.0;
+            spawnFishTrail(sx,sz,bobberPos.current.x,bobberPos.current.z,willBite);
+          }
+        }
         gs.biteTimer+=dt;
         if(gs.biteTimer>=gs.biteDelay){ gs.phase="bite"; gs.biteWindow=0; audioRef.current?.playBite(); if(settings.vibration) navigator.vibrate?.(90); spawnSplash3D(bobberPos.current.x,bobberPos.current.z,12); gs.shakeAmt=9; setUiPhase("bite"); }
         break;
@@ -1332,13 +1647,14 @@ export default function App() {
         gs.biteWindow+=dt;
         bobberPos.current.y=-(Math.sin(gs.time*10)*0.16+0.13);
         const biteWindowLimit=(settings.fishingAssist?2.5:1.6)*(ownedItems.has("comfy_chair")?1.5:1);
-        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=2+Math.random()*4; addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); setBiteScreenPos(null); }
+        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=5+Math.random()*25; addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); setBiteScreenPos(null); }
         break;
       case "reeling": {
         const rar=gs.currentCreature?.rarity??"common";
         const leftDrift=rar==="legendary"?0.44:rar==="rare"?0.36:0.28;
         const regionSpeed=rar==="legendary"?0.10:rar==="rare"?0.12:0.14;
         const holdNeeded=rar==="legendary"?2.4:rar==="rare"?1.9:1.5;
+        const stallLimit=rar==="legendary"?9:rar==="rare"?7:5;
         const driftDelta=leftDrift*dt;
         gs.reelMeter=Math.max(0,Math.min(1,gs.reelMeter-driftDelta));
         reelMeterVisRef.current=Math.max(0,Math.min(1,reelMeterVisRef.current-driftDelta*0.82));
@@ -1346,10 +1662,31 @@ export default function App() {
         gs.reelTarget=Math.max(gs.reelTargetSize*0.5+0.02,Math.min(1-gs.reelTargetSize*0.5-0.02,gs.reelTarget));
         reelTargetVisRef.current+=(gs.reelTarget-reelTargetVisRef.current)*Math.min(1,dt*2.2);
         const inZone=Math.abs(reelMeterVisRef.current-reelTargetVisRef.current)<gs.reelTargetSize*0.5;
-        if(inZone) gs.reelHoldTime+=dt; else gs.reelHoldTime=Math.max(0,gs.reelHoldTime-dt*0.5);
+        if(inZone){
+          gs.reelHoldTime+=dt;
+          gs.reelStallTime=0;
+        } else {
+          gs.reelHoldTime=Math.max(0,gs.reelHoldTime-dt*0.5);
+          gs.reelStallTime+=dt;
+        }
         setReelUI({meter:gs.reelMeter,target:gs.reelTarget,targetSize:gs.reelTargetSize,holdPct:Math.min(1,gs.reelHoldTime/holdNeeded),visMeter:reelMeterVisRef.current,visTarget:reelTargetVisRef.current});
         if(settings.holdToReel&&gs.mouseDown){ gs.reelMeter=Math.min(1,gs.reelMeter+0.18*dt); }
         if(gs.reelHoldTime>=holdNeeded){ gs.phase="caught"; gs.creatureT+=0; audioRef.current?.playSuccess(); if(settings.vibration) navigator.vibrate?.([50,40,80]); if(gs.currentCreature?.rarity==="legendary") audioRef.current?.playLegendary(); setViewCreature(gs.currentCreature); setViewSize(gs.currentSizeCm); setUiPhase("caught"); }
+        else if(gs.reelStallTime>=stallLimit){
+          gs.phase="idle";
+          gs.bobberLanded=false;
+          gs.currentCreature=null;
+          gs.currentSizeCm=0;
+          gs.reelMeter=0.5;
+          gs.reelTarget=0.5;
+          gs.reelTargetSize=0.22;
+          gs.reelHoldTime=0;
+          gs.reelStallTime=0;
+          addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow! Fish got away","#ff7070");
+          audioRef.current?.playMiss();
+          setUiPhase("idle");
+          setBiteScreenPos(null);
+        }
         break;
       }
       case "caught": gs.creatureT+=dt; break;
@@ -1366,7 +1703,7 @@ export default function App() {
   },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength,firstPersonMode]);
 
   // ── render3D ─────────────────────────────────────────────
-  const render3D=useCallback(()=>{
+  const render3D=useCallback((dt:number)=>{
     const sc=threeRef.current; if(!sc) return;
     const gs=gsRef.current,t=gs.time;
     const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,waterMesh,ambientLight,sun,hemiLight,fireOuter,fireInner,campLight,lanternLight,fishShadows,charGroup,charShadow}=sc;
@@ -1375,8 +1712,6 @@ export default function App() {
     charLerpRef.current.lerp(CHAR_POS,0.08);
     charGroup.visible=!firstPersonMode;
     charShadow.visible=!firstPersonMode;
-    charGroup.position.copy(charLerpRef.current);
-    charShadow.position.set(charLerpRef.current.x,0.34,charLerpRef.current.z+0.1);
 
     const walkDir=new THREE.Vector3(moveVelRef.current.x,0,moveVelRef.current.z);
     if(walkDir.lengthSq()>0.0001){
@@ -1394,15 +1729,40 @@ export default function App() {
     charGroup.rotation.y=charFacingYawRef.current;
 
     const walkSpeed=Math.hypot(moveVelRef.current.x,moveVelRef.current.z);
-    const isWalking=walkSpeed>0.18;
-    const walkPhase=t*8.4;
+    const inputMoving=Boolean(moveKeysRef.current.forward||moveKeysRef.current.back||moveKeysRef.current.left||moveKeysRef.current.right);
+    const isWalking=walkSpeed>0.03 || inputMoving || moveTargetActiveRef.current;
+    const walkPhase=isWalking ? t*11.5 + walkSpeed*0.8 : 0;
+    const bobAmount=isWalking ? Math.sin(walkPhase)*0.04 + walkSpeed*0.008 : 0;
+    charGroup.position.set(charLerpRef.current.x, charLerpRef.current.y + bobAmount, charLerpRef.current.z);
+    charShadow.position.set(charLerpRef.current.x,0.34,charLerpRef.current.z+0.1);
+
+    const bodyRoot=charGroup.getObjectByName("bodyRoot") as THREE.Group|undefined;
     const leftLegRoot=charGroup.getObjectByName("leftLegRoot") as THREE.Group|undefined;
     const rightLegRoot=charGroup.getObjectByName("rightLegRoot") as THREE.Group|undefined;
+    const leftArmRoot=charGroup.getObjectByName("leftArmRoot") as THREE.Group|undefined;
+    const rightArmRoot=charGroup.getObjectByName("rightArmRoot") as THREE.Group|undefined;
+    if(bodyRoot){
+      const bodyBob=isWalking?Math.sin(walkPhase)*0.015:0;
+      const bodyLean=isWalking?Math.sin(walkPhase+Math.PI/2)*0.03:0;
+      bodyRoot.position.y=THREE.MathUtils.damp(bodyRoot.position.y,bodyBob,0.16,1/60);
+      bodyRoot.rotation.z=THREE.MathUtils.damp(bodyRoot.rotation.z,isWalking?bodyLean:0,0.18,1/60);
+      bodyRoot.rotation.x=THREE.MathUtils.damp(bodyRoot.rotation.x,isWalking?Math.sin(walkPhase+0.25)*0.025:0,0.18,1/60);
+    }
     if(leftLegRoot&&rightLegRoot){
-      const leftSwing=Math.sin(walkPhase)*0.72;
-      const rightSwing=Math.sin(walkPhase+Math.PI)*0.72;
-      leftLegRoot.rotation.z=THREE.MathUtils.damp(leftLegRoot.rotation.z,isWalking?-leftSwing:0,0.18,1/60);
-      rightLegRoot.rotation.z=THREE.MathUtils.damp(rightLegRoot.rotation.z,isWalking?-rightSwing:0,0.18,1/60);
+      const stride = isWalking ? Math.sin(walkPhase) * 1.3 : 0;
+      const backSwing = isWalking ? 0.55 : 0;
+      leftLegRoot.rotation.x=THREE.MathUtils.damp(leftLegRoot.rotation.x,isWalking?-stride-backSwing:0,0.18,1/60);
+      rightLegRoot.rotation.x=THREE.MathUtils.damp(rightLegRoot.rotation.x,isWalking?stride-backSwing:0,0.18,1/60);
+      leftLegRoot.position.z=THREE.MathUtils.damp(leftLegRoot.position.z,isWalking?0.09:0,0.18,1/60);
+      rightLegRoot.position.z=THREE.MathUtils.damp(rightLegRoot.position.z,isWalking?-0.09:0,0.18,1/60);
+      leftLegRoot.position.y=THREE.MathUtils.damp(leftLegRoot.position.y,isWalking?0.02:0,0.2,1/60);
+      rightLegRoot.position.y=THREE.MathUtils.damp(rightLegRoot.position.y,isWalking?0.02:0,0.2,1/60);
+    }
+    if(leftArmRoot&&rightArmRoot){
+      const leftArmSwing=Math.sin(walkPhase+Math.PI/2)*0.18;
+      const rightArmSwing=Math.sin(walkPhase+Math.PI*1.5)*0.18;
+      leftArmRoot.rotation.x=THREE.MathUtils.damp(leftArmRoot.rotation.x,isWalking?leftArmSwing:0,0.2,1/60);
+      rightArmRoot.rotation.x=THREE.MathUtils.damp(rightArmRoot.rotation.x,isWalking?rightArmSwing:0,0.2,1/60);
     }
 
     // ── Day/Night cycle (1200s = 20 min full cycle, starts at night) ──
@@ -1415,25 +1775,6 @@ export default function App() {
     (scene.fog as THREE.FogExp2).color.setHex(ds.fogCol);
     if(skyRef.current){
       skyRef.current.style.background=ds.skyGrad;
-      const skyDir=new THREE.Vector3();
-      camera.getWorldDirection(skyDir);
-      const yaw=Math.atan2(skyDir.x,-skyDir.z);
-      const pitch=Math.atan2(skyDir.y,Math.hypot(skyDir.x,skyDir.z));
-      const skyShiftX=yaw*28;
-      const skyShiftY=pitch*16;
-      skyRef.current.style.transform=`translate3d(${skyShiftX}px,${skyShiftY}px,0)`;
-      skyRef.current.style.backgroundPosition=`${50+skyShiftX*0.08}% ${50+skyShiftY*0.06}%`;
-    }
-    if(starsRef.current){
-      const starDir=new THREE.Vector3();
-      camera.getWorldDirection(starDir);
-      const starYaw=Math.atan2(starDir.x,-starDir.z);
-      const starPitch=Math.atan2(starDir.y,Math.hypot(starDir.x,starDir.z));
-      const starShiftX=starYaw*42;
-      const starShiftY=starPitch*24;
-      starsRef.current.style.opacity="1";
-      starsRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
-      starsRef.current.style.backgroundPosition=`${50+starShiftX*0.12}% ${50+starShiftY*0.1}%`;
     }
 
     // Flat water surface with a gentle animated shimmer.
@@ -1513,6 +1854,22 @@ export default function App() {
       if(showRipples){ const ph=((t*0.48+i/3)%1),s=0.4+ph*5; ring.scale.set(s,s,s); (ring.material as THREE.MeshBasicMaterial).opacity=(1-ph)*0.3; ring.position.set(bobberPos.current.x,0.01,bobberPos.current.z); }
     });
 
+    const splashSlashObj=threeRef.current?.splashSlash;
+    if(gs.slash && splashSlashObj){
+      const slash=gs.slash;
+      const progress=1-slash.life/slash.maxLife;
+      const length=0.9 + progress*0.3;
+      const start=new THREE.Vector3(slash.x,0.05,slash.z);
+      const end=new THREE.Vector3(slash.x+Math.cos(slash.dir)*length,0.05,slash.z+Math.sin(slash.dir)*length);
+      (splashSlashObj.geometry as THREE.BufferGeometry).setFromPoints([start,end]);
+      (splashSlashObj.material as THREE.LineBasicMaterial).opacity = Math.max(0,1 - progress*1.4);
+      splashSlashObj.visible=true;
+      gs.slash.life-=dt;
+      if(gs.slash.life<=0) { gs.slash=null; splashSlashObj.visible=false; }
+    } else if(splashSlashObj){
+      splashSlashObj.visible=false;
+    }
+
     // Particles
     const parts=gs.particles, n=Math.min(parts.length,300);
     for(let i=0;i<300;i++){
@@ -1538,40 +1895,119 @@ export default function App() {
       controls.update();
     }
 
+    if(skyRef.current || starsRef.current){
+      const skyDir=new THREE.Vector3();
+      camera.getWorldDirection(skyDir);
+      const rawYaw=Math.atan2(skyDir.x,-skyDir.z);
+      const yawDelta=normalizeAngle(rawYaw-skyYawRef.current);
+      skyYawRef.current += yawDelta;
+      const pitch=Math.atan2(skyDir.y,Math.hypot(skyDir.x,skyDir.z));
+
+      if(skyRef.current){
+        const skyShiftX=skyYawRef.current*28;
+        const skyShiftY=pitch*16;
+        skyRef.current.style.transform=`translate3d(${skyShiftX}px,${skyShiftY}px,0)`;
+        skyRef.current.style.backgroundPosition=`${50+skyShiftX*0.08}% ${50+skyShiftY*0.06}%`;
+      }
+
+      if(starsRef.current){
+        const starShiftX=skyYawRef.current*42;
+        const starShiftY=pitch*24;
+        starsRef.current.style.opacity=`${Math.max(0, Math.min(1, ds.starOp))}`;
+        starsRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
+        starsRef.current.style.backgroundPosition=`${50+starShiftX*0.12}% ${50+starShiftY*0.1}%`;
+      }
+      if(shootingStarsContainerRef.current){
+        const starShiftX=skyYawRef.current*42;
+        const starShiftY=pitch*24;
+        shootingStarsContainerRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
+      }
+      const starVisibility = Math.max(0, Math.min(1, ds.starOp));
+      const nightActive = starVisibility > 0.2;
+      const spawnChance = dt * 0.08 * starVisibility;
+      if(nightActive && Math.random() < spawnChance && shootingStarsRef.current.length < 6){
+        const fromLeft = Math.random() < 0.5;
+        const entryX = fromLeft ? -0.12 : 1.12;
+        const entryY = 0.05 + Math.random() * 0.25;
+        const angle = fromLeft ? (0.22 + Math.random() * 0.18) : (Math.PI - (0.22 + Math.random() * 0.18));
+        shootingStarsRef.current.push({ x: entryX, y: entryY, angle, length:120 + Math.random() * 90, speed:0.55 + Math.random() * 0.45, life:0.85 + Math.random() * 0.6, maxLife:0.85 + Math.random() * 0.6 });
+      }
+      if(shootingStarsContainerRef.current){
+        const stars=shootingStarsRef.current;
+        const nodes=shootingStarsContainerRef.current.children;
+        for(let i=stars.length-1;i>=0;i--){
+          const star=stars[i];
+          star.x += Math.cos(star.angle) * star.speed * dt;
+          star.y += Math.sin(star.angle) * star.speed * dt;
+          star.life -= dt;
+          if(star.life <= 0 || star.x < -0.2 || star.x > 1.2 || star.y > 1.2){
+            stars.splice(i,1);
+          }
+        }
+        while(nodes.length > stars.length){ shootingStarsContainerRef.current.removeChild(nodes[nodes.length-1]); }
+        while(nodes.length < stars.length){
+          const el=document.createElement("div");
+          el.className="sp-shooting-star";
+          shootingStarsContainerRef.current.appendChild(el);
+        }
+        for(let i=0;i<stars.length;i++){
+          const star=stars[i];
+          const el=nodes[i] as HTMLDivElement;
+          el.style.opacity = `${Math.max(0, Math.min(1, star.life / star.maxLife))}`;
+          el.style.width = `${star.length}px`;
+          el.style.transform = `translate(${star.x*100}%,${star.y*100}%) rotate(${star.angle}rad)`;
+        }
+      }
+    }
+
     if(compassDialRef.current){
       const cameraDirection=new THREE.Vector3();
       camera.getWorldDirection(cameraDirection);
       const heading=Math.atan2(cameraDirection.x,-cameraDirection.z);
-      compassDialRef.current.style.transform=`rotate(${-heading}rad)`;
-    }
-
-    if(starsRef.current){
-      const az=controls.getAzimuthalAngle();
-      const po=controls.getPolarAngle();
-      const shiftX=Math.sin(az)*12;
-      const shiftY=(po-0.55*Math.PI)*8;
-      starsRef.current.style.backgroundPosition=`${50-shiftX}% ${50-shiftY}%`;
+      const current=compassHeadingRef.current;
+      let delta=heading-current;
+      if(delta>Math.PI) delta-=Math.PI*2;
+      if(delta<-Math.PI) delta+=Math.PI*2;
+      compassHeadingRef.current=current+delta;
+      compassDialRef.current.style.transform=`rotate(${-(compassHeadingRef.current)}rad)`;
     }
 
     renderer.render(scene,camera);
   },[firstPersonMode,settings.fov,settings.shadows,settings.viewDistance,settings.qualityPreset,settings.resolution,settings.antiAliasing]);
 
   // ── Input ─────────────────────────────────────────────────
-  const getRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
+  const getRawRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
     const sc=threeRef.current; if(!sc) return null;
-    const{renderer,camera,raycaster,castPlane}=sc;
+    const{renderer,camera,raycaster,castPlane,waterMesh}=sc;
     const rect=renderer.domElement.getBoundingClientRect();
-    const mx=((e.clientX-rect.left)/rect.width)*2-1;
-    const my=-((e.clientY-rect.top)/rect.height)*2+1;
+    const mx = firstPersonMode ? 0 : ((e.clientX-rect.left)/rect.width)*2-1;
+    const my = firstPersonMode ? 0 : -((e.clientY-rect.top)/rect.height)*2+1;
     raycaster.setFromCamera(new THREE.Vector2(mx,my),camera);
     const hit=new THREE.Vector3();
-    if(!raycaster.ray.intersectPlane(castPlane,hit)) return null;
-    hit.x=Math.max(POND_MIN_X,Math.min(POND_MAX_X,hit.x));
-    hit.z=Math.max(POND_MIN_Z,Math.min(8,hit.z));
-    hit.y=0; return hit;
-  },[]);
+    if(raycaster.ray.intersectPlane(castPlane,hit)){
+      hit.y=0;
+      return hit;
+    }
+    if(waterMesh){
+      const waterHits=raycaster.intersectObject(waterMesh, true);
+      if(waterHits.length>0){
+        const p=waterHits[0].point;
+        return new THREE.Vector3(p.x,0,p.z);
+      }
+    }
+    return null;
+  },[firstPersonMode]);
+
+  const getRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
+    const hit=getRawRayHit(e); if(!hit) return null;
+    const clamped=clampToWater(hit.x,hit.z);
+    hit.x=clamped.x;
+    hit.z=clamped.z;
+    return hit;
+  },[getRawRayHit]);
 
   const handlePointerDown=useCallback((e:React.PointerEvent)=>{
+    rootRef.current?.focus();
     const isGameArea = containerRef.current?.contains(e.target as Node);
     if (isGameArea){
       const target = e.currentTarget as HTMLElement;
@@ -1585,7 +2021,7 @@ export default function App() {
     }
     if(firstPersonMode && e.button===0){
       const canvas=threeRef.current?.renderer.domElement;
-      const overlayActive=showTitleScreen || journalOpen || showStore || showSettings || uiPhase==="reeling" || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
+      const overlayActive=showTitleScreen || journalOpen || showStore || showSettings || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
       if(overlayActive){
         fpLookActiveRef.current=false;
         fpRightDragActiveRef.current=false;
@@ -1604,18 +2040,43 @@ export default function App() {
     if(e.button!==0) return;
     initAudio();
     const gs=gsRef.current; gs.mouseDown=true;
-    if(gs.phase==="reeling" && containerRef.current?.contains(e.target as Node)){
+    const clickedReelUI=(e.target instanceof HTMLElement) && Boolean(e.target.closest(".sp-reel-wrap"));
+    if(gs.phase==="reeling" && (containerRef.current?.contains(e.target as Node) || clickedReelUI)){
       const clickBoost=gs.currentCreature?.rarity==="legendary"?0.14:gs.currentCreature?.rarity==="rare"?0.12:0.10;
       gs.reelMeter=Math.min(1,gs.reelMeter+clickBoost);
       reelMeterVisRef.current=Math.min(1,reelMeterVisRef.current+clickBoost*0.95);
     }
+    if(gs.phase==="fishing"){
+      gs.phase="idle";
+      gs.bobberLanded=false;
+      gs.biteTimer=0;
+      gs.reelMeter=0.5;
+      gs.reelTarget=0.5;
+      gs.reelTargetSize=0.22;
+      setUiPhase("idle");
+      setBiteScreenPos(null);
+      addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Cast canceled","#ff7070");
+      audioRef.current?.playMiss();
+      return;
+    }
+
     if(gs.phase==="idle"){
       const sc=threeRef.current;
       if(sc){
         const rect=sc.renderer.domElement.getBoundingClientRect();
-        const mx=((e.clientX-rect.left)/rect.width)*2-1;
-        const my=-((e.clientY-rect.top)/rect.height)*2+1;
-        sc.raycaster.setFromCamera(new THREE.Vector2(mx,my),sc.camera);
+        const mx=firstPersonMode ? 0 : ((e.clientX-rect.left)/rect.width)*2-1;
+        const my=firstPersonMode ? 0 : -((e.clientY-rect.top)/rect.height)*2+1;
+        const screenPos=new THREE.Vector2(mx,my);
+        sc.raycaster.setFromCamera(screenPos,sc.camera);
+
+        if(sc.tentG){
+          const tentHits=sc.raycaster.intersectObjects(sc.tentG.children, true);
+          if(tentHits.length>0){
+            setShowSleepMenu(true);
+            return;
+          }
+        }
+
         const rewardHits=sc.raycaster.intersectObjects([sc.easterEggTarget], true);
         if(rewardHits.length>0){
           setFishCoins(prev=>prev+1000);
@@ -1625,19 +2086,21 @@ export default function App() {
         }
       }
 
-      const hit=getRayHit(e);
-      if(!hit) return;
-      if(inPondXZ(hit.x,hit.z)){
+      const rawHit=getRawRayHit(e);
+      if(!rawHit) return;
+      if(inPondXZ(rawHit.x,rawHit.z) && !isDockArea(rawHit.x,rawHit.z)){
+        const hit=getRayHit(e);
+        if(!hit) return;
         castTarget.current.copy(hit);
         scaledCastTarget.current.copy(hit);
         gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time;
         setUiPhase("charging");
       } else {
-        const dx=hit.x-(-7.2), dz=hit.z-3.0;
+        const dx=rawHit.x-(-7.2), dz=rawHit.z-3.0;
         if(Math.sqrt(dx*dx+dz*dz)<2.5){
           setShowSleepMenu(true);
-        } else if(isShoreArea(hit.x,hit.z,0.35)){
-          const clamped=clampToShore(hit.x,hit.z);
+        } else if(isShoreArea(rawHit.x,rawHit.z,0.35) || isDockArea(rawHit.x,rawHit.z,0.35)){
+          const clamped=clampToShore(rawHit.x,rawHit.z);
           charTargetRef.current.set(clamped.x,0.32,clamped.z);
           moveTargetActiveRef.current=true;
         }
@@ -1650,7 +2113,7 @@ export default function App() {
       // rarity difficulty: common=easy, rare=hard, legendary=brutal
       const netBonus=ownedItems.has("bigger_net")?0.05:0;
       const zoneSize=(caught.rarity==="legendary"?0.10:caught.rarity==="rare"?0.15:0.24)+netBonus+(settings.fishingAssist?0.08:0);
-      gs.reelMeter=0.5; gs.reelTarget=0.22+Math.random()*0.56; gs.reelTargetSize=zoneSize; gs.reelHoldTime=0;
+      gs.reelMeter=0.5; gs.reelTarget=0.22+Math.random()*0.56; gs.reelTargetSize=zoneSize; gs.reelHoldTime=0; gs.reelStallTime=0;
       reelMeterVisRef.current=0.5; reelTargetVisRef.current=gs.reelTarget;
       audioRef.current?.playReel(); setUiPhase("reeling"); setBiteScreenPos(null);
     }
@@ -1696,7 +2159,7 @@ export default function App() {
       fpLookActiveRef.current=fpPointerLockedRef.current || fpRightDragActiveRef.current;
       syncFirstPersonCursor();
     };
-    const onMouseMove=(e:MouseEvent)=>{
+    const onMouseMove=(e:globalThis.MouseEvent)=>{
       if(!firstPersonMode || !fpPointerLockedRef.current || !fpLookActiveRef.current) return;
       applyFpLookDelta(e.movementX,e.movementY);
     };
@@ -1732,42 +2195,55 @@ export default function App() {
     const onWindowKeyDown=(e:KeyboardEvent)=>{
       const gs=gsRef.current;
       if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement) return;
+
+      const key=e.key.toLowerCase();
+      const code=e.code;
+      const isMoveKey=key==="w"||key==="a"||key==="s"||key==="d"||code==="KeyW"||code==="KeyA"||code==="KeyS"||code==="KeyD";
+      if(isMoveKey){
+        e.preventDefault();
+        e.stopPropagation();
+      }
+
       if(e.key==="j"||e.key==="J"){ setJournalOpen(open=>!open); return; }
       if(e.key==="b"||e.key==="B"){ setShowStore(open=>!open); return; }
       if(e.key==="Escape"){ 
         if(showSettings || showStore || showSleepMenu || journalOpen){
           setShowSettings(false); setShowStore(false); setShowSleepMenu(false); setJournalOpen(false);
+          clearMovementInputs();
         } else {
           initAudio(); setShowSettings(true);
         }
         return; 
       }
       if(e.key==="h"||e.key==="H"){ setHudVisible(visible=>!visible); return; }
-      if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fin-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
+      if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fish-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
       if(e.key==="Shift"){ sprintRef.current=true; return; }
       if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); initAudio(); gs.mouseDown=true; const centerTarget=new THREE.Vector3(0,0,-5); castTarget.current.copy(centerTarget); scaledCastTarget.current.copy(centerTarget); gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time; setUiPhase("charging"); return; }
       const canMoveInput=gs.phase==="idle"||gs.phase==="charging"||gs.phase==="casting"||gs.phase==="fishing"||gs.phase==="bite";
       if(!canMoveInput) return;
-      if(e.key==="w"||e.key==="W"||e.code==="KeyW") moveKeysRef.current.forward=true;
-      if(e.key==="s"||e.key==="S"||e.code==="KeyS") moveKeysRef.current.back=true;
-      if(e.key==="a"||e.key==="A"||e.code==="KeyA") moveKeysRef.current.left=true;
-      if(e.key==="d"||e.key==="D"||e.code==="KeyD") moveKeysRef.current.right=true;
+      if(key==="w"||code==="KeyW") moveKeysRef.current.forward=true;
+      if(key==="s"||code==="KeyS") moveKeysRef.current.back=true;
+      if(key==="a"||code==="KeyA") moveKeysRef.current.left=true;
+      if(key==="d"||code==="KeyD") moveKeysRef.current.right=true;
     };
     const onWindowKeyUp=(e:KeyboardEvent)=>{
+      const key=e.key.toLowerCase();
+      const code=e.code;
       if(e.key==="Shift"){ sprintRef.current=false; return; }
       if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); const gs=gsRef.current; gs.mouseDown=false; if(gs.chargeLevel>=0.05){ scaledCastTarget.current.copy(getScaledTarget()); gs.phase="casting"; gs.castAnimT=0; audioRef.current?.playCast(); setUiPhase("casting"); } return; }
-      if(e.key==="w"||e.key==="W"||e.code==="KeyW") moveKeysRef.current.forward=false;
-      if(e.key==="s"||e.key==="S"||e.code==="KeyS") moveKeysRef.current.back=false;
-      if(e.key==="a"||e.key==="A"||e.code==="KeyA") moveKeysRef.current.left=false;
-      if(e.key==="d"||e.key==="D"||e.code==="KeyD") moveKeysRef.current.right=false;
+      if(key==="w"||code==="KeyW") moveKeysRef.current.forward=false;
+      if(key==="s"||code==="KeyS") moveKeysRef.current.back=false;
+      if(key==="a"||code==="KeyA") moveKeysRef.current.left=false;
+      if(key==="d"||code==="KeyD") moveKeysRef.current.right=false;
     };
-    window.addEventListener("keydown", onWindowKeyDown);
-    window.addEventListener("keyup", onWindowKeyUp);
+    document.addEventListener("keydown", onWindowKeyDown);
+    document.addEventListener("keyup", onWindowKeyUp);
     return ()=>{
-      window.removeEventListener("keydown", onWindowKeyDown);
-      window.removeEventListener("keyup", onWindowKeyUp);
+      clearMovementInputs();
+      document.removeEventListener("keydown", onWindowKeyDown);
+      document.removeEventListener("keyup", onWindowKeyUp);
     };
-  },[initAudio,getScaledTarget,showSettings,showStore,showSleepMenu,journalOpen]);
+  },[clearMovementInputs,initAudio,getScaledTarget,showSettings,showStore,showSleepMenu,journalOpen]);
 
   // Exit pointer lock and restore the cursor when overlays or title UI are active
   useEffect(()=>{
@@ -1792,6 +2268,11 @@ export default function App() {
   const handleRelease=useCallback(()=>{
     const gs=gsRef.current;
     if(gs.phase !== "caught") return;
+    const earned = gs.currentCreature ? FISH_VALUE[gs.currentCreature.rarity] : 0;
+    if(earned){
+      setFishCoins(prev=>prev+earned);
+      addFloatText(CHAR_POS.x,CHAR_POS.y+3.5,CHAR_POS.z,`+${earned}🪙`,RC[gs.currentCreature!.rarity]);
+    }
     gs.phase="idle"; gs.currentCreature=null; gs.currentSizeCm=0; gs.bobberLanded=false;
     gs.reelMeter=0.5; gs.reelTarget=0.5; gs.reelTargetSize=0.22; gs.reelHoldTime=0;
     setViewCreature(null); setViewSize(0); setUiPhase("idle");
@@ -1843,8 +2324,13 @@ export default function App() {
     const resize=()=>{ sc.renderer.setSize(window.innerWidth,window.innerHeight); sc.camera.aspect=window.innerWidth/window.innerHeight; sc.camera.updateProjectionMatrix(); };
     window.addEventListener("resize",resize);
     const loop=(ts:number)=>{
+      if (typeof window !== "undefined") {
+        const win = window as any;
+        win.__filmNFinDebug = win.__filmNFinDebug || {};
+        win.__filmNFinDebug.loopCount = (win.__filmNFinDebug.loopCount || 0) + 1;
+      }
       const dt=Math.min((ts-lastTRef.current)/1000,0.05); lastTRef.current=ts;
-      updateGame(dt); render3D();
+      updateGame(dt); render3D(dt);
       animRef.current=requestAnimationFrame(loop);
     };
     animRef.current=requestAnimationFrame(loop);
@@ -1852,9 +2338,17 @@ export default function App() {
   },[updateGame,render3D]);
 
   // ── Journal helpers ────────────────────────────────────────
-  const handleJournalPhotoClick=(photoId:number)=>{
-    if(stickerMode){ setPhotos(prev=>prev.map(p=>p.id===photoId?{...p,stickers:[...p.stickers,{emoji:stickerMode,x:40+Math.random()*40,y:40+Math.random()*40,angle:(Math.random()-0.5)*40}]}:p)); audioRef.current?.playSticker(); setStickerMode(null); }
-    else setSelectedPhoto(prev=>prev===photoId?null:photoId);
+  const handleJournalPhotoClick=(photoId:number, event?: ReactMouseEvent<HTMLDivElement>)=>{
+    if(stickerMode && event){
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const x = Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100));
+      const y = Math.max(0, Math.min(100, ((event.clientY - bounds.top) / bounds.height) * 100));
+      setPhotos(prev=>prev.map(p=>p.id===photoId?{...p,stickers:[...p.stickers,{emoji:stickerMode,x,y,angle:(Math.random()-0.5)*40}]}:p));
+      audioRef.current?.playSticker();
+      setStickerMode(null);
+    } else {
+      setSelectedPhoto(prev=>prev===photoId?null:photoId);
+    }
   };
   const handleSlotClick=(slot:number)=>{
     if(selectedPhoto!==null){ setPhotos(prev=>prev.map(p=>p.id===selectedPhoto?{...p,slot}:p.slot===slot?{...p,slot:null}:p)); setSelectedPhoto(null); }
@@ -1866,7 +2360,7 @@ export default function App() {
   // ══════════════════════════════════════════════════════════════
 
   return (
-    <div className={`sp-root ${hudVisible?"":"sp-hud-hidden"}`}
+    <div ref={rootRef} className={`sp-root ${hudVisible?"":"sp-hud-hidden"}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -1883,6 +2377,10 @@ export default function App() {
             onResetProgress={() => { setShowResetConfirm(true); }}
           />
         </div>
+      )}
+
+      {firstPersonMode && !showTitleScreen && !showSettings && !showStore && !journalOpen && !showResetConfirm && (
+        <div className="sp-crosshair" />
       )}
 
       {/* Reset confirmation dialog */}
@@ -1902,6 +2400,7 @@ export default function App() {
       {/* Sky gradient (shows through transparent WebGL canvas) */}
       <div ref={skyRef} className="sp-sky" />
       <div ref={starsRef} className="sp-stars" />
+      <div ref={shootingStarsContainerRef} className="sp-shooting-stars" />
       <div ref={containerRef} className="sp-3d" />
 
       {/* Flash */}
@@ -2192,30 +2691,6 @@ export default function App() {
 
               {settingsTab==="controls"&&(
                 <div className="sp-settings-page">
-                  <div className="sp-settings-section-title">CONTROLLER</div>
-                  <div className="sp-settings-card">
-                    <div className="sp-settings-card-row">
-                      <div className="sp-settings-form-label-wrap">
-                        <div className="sp-settings-form-label">Vibration</div>
-                        <div className="sp-settings-form-hint">haptic feedback on catches</div>
-                      </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.vibration ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.vibration} onClick={() => setSettings(s=>({...s,vibration:!s.vibration}))}>
-                        <span className="sp-settings-toggle-track" />
-                        <span className="sp-settings-toggle-knob" />
-                      </button>
-                    </div>
-                    <div className="sp-settings-card-row">
-                      <div className="sp-settings-form-label-wrap">
-                        <div className="sp-settings-form-label">Hold to Reel</div>
-                        <div className="sp-settings-form-hint">hold button instead of mash</div>
-                      </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.holdToReel ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.holdToReel} onClick={() => setSettings(s=>({...s,holdToReel:!s.holdToReel}))}>
-                        <span className="sp-settings-toggle-track" />
-                        <span className="sp-settings-toggle-knob" />
-                      </button>
-                    </div>
-                  </div>
-
                   <div className="sp-settings-section-title">KEYBOARD BINDINGS</div>
                   <div className="sp-settings-binding-list">
                     {[
@@ -2250,11 +2725,29 @@ export default function App() {
                         <small>Save your current progress</small>
                       </span>
                     </button>
+                    <button className="sp-settings-action-btn" onClick={()=>{
+                      const spot=findNearbySafeSpot(CHAR_POS.x,CHAR_POS.z);
+                      CHAR_POS.x=spot.x;
+                      CHAR_POS.z=spot.z;
+                      CHAR_POS.y=getTerrainHeight(spot.x,spot.z)-0.22;
+                      moveVelRef.current.set(0,0,0);
+                      moveTargetActiveRef.current=false;
+                      charLerpRef.current.set(spot.x, CHAR_POS.y, spot.z);
+                      charTargetRef.current.copy(charLerpRef.current);
+                      addFloatText(spot.x,CHAR_POS.y+3,spot.z,"Unstuck!","#86fff1");
+                      setShowSettings(false);
+                    }}>
+                      <span className="sp-settings-action-icon">↺</span>
+                      <span className="sp-settings-action-copy">
+                        <strong>Unstuck</strong>
+                        <small>Move you to the nearest safe spot</small>
+                      </span>
+                    </button>
                     <button className="sp-settings-action-btn sp-settings-action-danger" onClick={()=>{ setShowSettings(false); setShowTitleScreen(true); }}>
                       <span className="sp-settings-action-icon">⌂</span>
                       <span className="sp-settings-action-copy">
                         <strong>Return to Main Menu</strong>
-                        <small>Leave the pond and return to Film 'n Fin</small>
+                        <small>Leave the pond and return to Film 'n Fish</small>
                       </span>
                     </button>
                   </div>
@@ -2345,7 +2838,7 @@ export default function App() {
       {/* ── JOURNAL ─────────────────────────────────────────── */}
       <div className={`sp-journal ${journalOpen?"sp-journal-open":""}`}>
         <div className="sp-journal-header">
-          <div className="sp-jh-title">Film 'n Fin</div>
+          <div className="sp-jh-title">Film 'n Fish</div>
           <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches &nbsp;·&nbsp; 🪙 {fishCoins} coins</div>
           <button className="sp-store-btn sp-journal-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
         </div>
@@ -2355,19 +2848,13 @@ export default function App() {
         </div>
         {activePage===0&&(
           <div className="sp-page">
-            <div className="sp-page-title">Species</div>
-            {catalogEntries.map(({creature:c,caught})=>(
-              <div key={c.id} className={`sp-cat-row ${caught?"sp-cat-caught":""}`}>
-                <div className="sp-check" style={{borderColor:RC[c.rarity],background:caught?RC[c.rarity]:"transparent"}}>{caught?"✓":""}</div>
-                <div className="sp-cname" style={{color:caught?"#f0e0c0":"#b89572"}}>{c.name}</div>
-                <div className="sp-crar" style={{color:caught?"#f0d080":"#c39a72"}}>{c.rarity}</div>
-              </div>
-            ))}
+            <div className="sp-page-title">Discovered Species</div>
+            <div className="sp-journal-summary">{new Set(photos.map(p=>p.creature.id)).size} / {CREATURES.length} species discovered</div>
             {photos.length>0&&<>
               <div className="sp-page-title" style={{marginTop:18}}>Photos</div>
               <div className="sp-loose-grid">
                 {photos.map(ph=>(
-                  <div key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} onClick={()=>handleJournalPhotoClick(ph.id)}>
+                  <div key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} onClick={e=>handleJournalPhotoClick(ph.id,e)}>
                     <img src={ph.photoUrl} alt={ph.creature.name} className="sp-loose-img"/>
                     <div className="sp-ph-name" style={{color:RC[ph.creature.rarity]}}>{ph.creature.name}</div>
                     {ph.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
@@ -2417,9 +2904,12 @@ export default function App() {
 
           <button className={`sp-settings-toggle ${journalOpen?"sp-settings-toggle-journal-open":""}`} onClick={()=>{ initAudio(); setShowSettings(true); }} title="Settings">⚙</button>
 
-          {/* Coin display */}
-          <div className="sp-coin-hud sp-hud-box" onPointerDown={e=>e.stopPropagation()}>
-            <span className="sp-coin-val">🪙 {fishCoins}</span>
+          {/* Top-right HUD cluster */}
+          <div className="sp-hud-right-cluster" onPointerDown={e=>e.stopPropagation()}>
+            <button className="sp-store-btn sp-hud-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
+            <div className="sp-coin-hud sp-hud-box" onPointerDown={e=>e.stopPropagation()}>
+              <span className="sp-coin-val">🪙 {fishCoins}</span>
+            </div>
           </div>
 
           <div className="sp-compass sp-hud-box" aria-label="Compass" style={{transform:`scale(${settings.compassScale})`,transformOrigin:"top right"}}>
@@ -2442,12 +2932,12 @@ export default function App() {
           {uiPhase=="idle"&&settings.tutorialHints&&<div className="sp-hint">Hold + aim at the water &nbsp;·&nbsp; Release to cast &nbsp;·&nbsp; Right-drag to rotate camera</div>}
 
           {/* Watermark */}
-          <div className="sp-watermark">FILM 'N FIN</div>
+          <div className="sp-watermark">FILM 'N FISH</div>
         </>
       )}
 
       <style>{`
-        /* ══ Film N Fin palette ════════════════════════════════
+        /* ══ Film 'n Fish palette ════════════════════════════════
            panel-dark   : #2a1608   (outer panel, darkest wood)
            panel-mid    : #3d2010   (inner panel fill)
            panel-light  : #4e2c18   (hover/raised surfaces)
@@ -2463,11 +2953,11 @@ export default function App() {
         *{ box-sizing:border-box; }
         .sp-root{ position:relative; width:100vw; height:100vh; overflow:hidden; background:#0a0604; user-select:none; font-family:'VT323',monospace; }
         .sp-hud-hidden .sp-jbtn,.sp-hud-hidden .sp-settings-toggle,.sp-hud-hidden .sp-coin-hud,.sp-hud-hidden .sp-compass,.sp-hud-hidden .sp-counter,.sp-hud-hidden .sp-hint,.sp-hud-hidden .sp-watermark{ display:none; }
-        .sp-sky{ position:absolute; inset:0; z-index:0; background:linear-gradient(to bottom,#050814 0%,#040912 35%,#060d1e 70%,#080f22 100%); transform-origin:center center; will-change:transform,background-position; }
+        .sp-sky{ position:absolute; inset:-20%; z-index:0; background:linear-gradient(to bottom,#050814 0%,#040912 35%,#060d1e 70%,#080f22 100%); transform-origin:center center; will-change:transform,background-position; }
 
         /* ── Stars ──────────────────────────────────────────── */
         .sp-stars{
-          position:absolute; inset:0; z-index:0; pointer-events:none; opacity:1; transform-origin:center center; will-change:transform,background-position;
+          position:absolute; inset:-20%; z-index:0; pointer-events:none; opacity:1; transform-origin:center center; will-change:transform,background-position;
           background-image:
             radial-gradient(1.5px 1.5px at 8% 7%,rgba(255,255,255,0.9) 0%,transparent 100%),
             radial-gradient(1px 1px at 18% 3%,rgba(255,255,255,0.72) 0%,transparent 100%),
@@ -2489,6 +2979,18 @@ export default function App() {
             radial-gradient(1px 1px at 82% 24%,rgba(255,255,255,0.48) 0%,transparent 100%),
             radial-gradient(1px 1px at 50% 34%,rgba(255,255,255,0.4) 0%,transparent 100%);
           animation:starTwinkle 5s ease-in-out infinite alternate;
+        }
+        .sp-shooting-stars{ position:absolute; inset:-20%; z-index:0; pointer-events:none; overflow:hidden; }
+        .sp-shooting-star{
+          position:absolute;
+          top:0;
+          left:0;
+          height:2px;
+          border-radius:999px;
+          background:linear-gradient(90deg, rgba(255,255,255,0.95) 0%, rgba(255,255,255,0.65) 25%, rgba(255,255,255,0.12) 60%, rgba(255,255,255,0) 100%);
+          filter:drop-shadow(0 0 3px rgba(255,255,255,0.8));
+          transform-origin:left center;
+          will-change:transform,opacity,width;
         }
         @keyframes starTwinkle{ from{opacity:1} to{opacity:0.7} }
 
@@ -2517,6 +3019,43 @@ export default function App() {
         .sp-charge-fill{ height:100%; border-radius:1px; transition:width 0.06s,background 0.2s; }
         .sp-charge-shine{ display:none; }
         .sp-charge-hint{ font-family:'VT323',monospace; font-size:15px; color:#907060; text-align:center; margin-top:8px; }
+
+        .sp-crosshair{
+          position:absolute;
+          top:50%;
+          left:50%;
+          width:18px;
+          height:18px;
+          transform:translate(-50%,-50%);
+          pointer-events:none;
+          z-index:62;
+        }
+        .sp-crosshair:before,
+        .sp-crosshair:after{
+          content:'';
+          position:absolute;
+          background:rgba(240,224,192,0.92);
+        }
+        .sp-crosshair:before{
+          left:50%;
+          top:0;
+          width:2px;
+          height:100%;
+          transform:translateX(-50%);
+        }
+        .sp-crosshair:after{
+          top:50%;
+          left:0;
+          width:100%;
+          height:2px;
+          transform:translateY(-50%);
+        }
+        .sp-crosshair::after{
+          background:rgba(240,224,192,0.92);
+        }
+        .sp-crosshair::before{
+          background:rgba(240,224,192,0.92);
+        }
 
         /* ── Reel meter ──────────────────────────────────────── */
         .sp-reel-wrap{ position:absolute; bottom:72px; left:50%; transform:translateX(-50%); z-index:35; padding:16px 28px 14px; min-width:420px; max-width:580px; width:62vw; }
@@ -2560,18 +3099,20 @@ export default function App() {
         .sp-vf-meta{ text-align:center; margin-top:8px; font-family:'Caveat',cursive; font-size:16px; color:#907060; }
 
         /* ── Polaroid ─────────────────────────────────────────── */
-        .sp-polaroid{ background:#f0ead8; border-radius:3px; padding:10px 10px 52px; box-shadow:0 20px 50px rgba(0,0,0,0.7),0 0 0 1px rgba(0,0,0,0.2); width:240px; }
-        .sp-tape{ position:relative; left:50%; transform:translateX(-50%) rotate(-3deg); width:70px; height:18px; background:rgba(255,235,180,0.65); margin-bottom:6px; }
-        .sp-pol-photo{ position:relative; width:220px; height:220px; overflow:hidden; background:#1a1a1a; border-radius:1px; }
-        .sp-pol-dev{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
-        .sp-pol-dev span{ font-family:'Caveat',cursive; font-size:18px; color:rgba(255,255,255,0.5); animation:devPulse 1s infinite alternate; }
-        @keyframes devPulse{ from{opacity:0.3} to{opacity:0.85} }
-        .sp-pol-label{ padding-top:10px; }
-        .sp-pol-name{ font-family:'Caveat',cursive; font-size:20px; font-weight:700; color:#2a1808; margin-bottom:3px; }
-        .sp-pol-meta{ font-family:'Caveat',cursive; font-size:15px; color:#6a5040; margin-bottom:2px; }
-        .sp-pol-date{ font-family:'Caveat',cursive; font-size:13px; color:#9a8070; margin-bottom:5px; }
-        .sp-pol-flavor{ font-family:'Caveat',cursive; font-size:14px; color:#7a6858; font-style:italic; line-height:1.45; }
-        @keyframes polDrop{ from{transform:translateY(-60px) scale(0.75);opacity:0} to{opacity:1} }
+        .sp-polaroid{ background:#f1eadc; border-radius:16px; padding:18px 18px 72px; box-shadow:0 28px 70px rgba(0,0,0,0.24),0 0 0 1px rgba(0,0,0,0.08); width:262px; border:1px solid rgba(0,0,0,0.06); position:relative; }
+        .sp-polaroid::before{ content:""; position:absolute; top:8px; left:12px; right:12px; bottom:20px; border:1px solid rgba(0,0,0,0.04); border-radius:14px; pointer-events:none; }
+        .sp-tape{ position:relative; left:50%; transform:translateX(-50%) rotate(-2deg); width:72px; height:18px; background:rgba(238,225,188,0.9); margin-bottom:8px; border-radius:4px; box-shadow:0 2px 12px rgba(0,0,0,0.12); }
+        .sp-pol-photo{ position:relative; width:232px; height:232px; overflow:hidden; background:#e7dcc9; border-radius:10px; border:12px solid #f1eadc; box-shadow:inset 0 0 0 1px rgba(0,0,0,0.06); }
+        .sp-pol-photo img{ display:block; width:100%; height:100%; object-fit:cover; filter:contrast(0.98) brightness(0.96); }
+        .sp-pol-dev{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,0.18); }
+        .sp-pol-dev span{ font-family:'Caveat',cursive; font-size:18px; color:rgba(255,255,255,0.85); animation:devPulse 1s infinite alternate; letter-spacing:1px; }
+        @keyframes devPulse{ from{opacity:0.35} to{opacity:0.85} }
+        .sp-pol-label{ padding-top:14px; padding-left:6px; padding-right:6px; text-align:center; }
+        .sp-pol-name{ font-family:'VT323',monospace; font-size:13px; letter-spacing:0.14em; color:#2c2313; margin-bottom:6px; text-transform:uppercase; }
+        .sp-pol-meta{ font-family:'VT323',monospace; font-size:11px; color:#5b4f42; margin-bottom:4px; text-transform:uppercase; opacity:0.88; }
+        .sp-pol-date{ font-family:'VT323',monospace; font-size:10px; color:#5b4f42; margin-bottom:8px; opacity:0.7; }
+        .sp-pol-flavor{ font-family:'Caveat',cursive; font-size:12px; color:#685849; line-height:1.45; }
+        @keyframes polDrop{ from{transform:translateY(-60px) rotate(-3deg) scale(0.75);opacity:0} to{opacity:1} }
 
         /* ══ Journal panel style ═══════════════════════════════ */
         .sp-journal{ position:absolute; top:0; left:-400px; width:380px; height:100%; background:#2a1608; border-right:4px solid #c87828; box-shadow:none; transition:left 0.4s cubic-bezier(0.34,1.3,0.64,1),box-shadow 0.3s; overflow-y:auto; overflow-x:hidden; z-index:60; }
@@ -2646,9 +3187,11 @@ export default function App() {
         /* ── Hint & watermark ────────────────────────────────── */
         .sp-hint{ position:fixed; bottom:18px; left:50%; transform:translateX(-50%); color:rgba(200,160,100,0.5); font-family:'VT323',monospace; font-size:16px; pointer-events:none; white-space:nowrap; z-index:40; }
         .sp-watermark{ position:fixed; bottom:14px; right:18px; color:rgba(200,140,80,0.1); font-family:'Press Start 2P',monospace; font-size:9px; letter-spacing:3px; pointer-events:none; z-index:40; }
-        .sp-coin-hud{ position:fixed; top:16px; right:16px; display:flex; align-items:center; gap:10px; padding:6px 12px; z-index:65; }
+        .sp-hud-right-cluster{ position:fixed; top:16px; right:16px; display:flex; align-items:center; gap:8px; z-index:65; }
+        .sp-coin-hud{ display:flex; align-items:center; gap:10px; padding:6px 12px; }
         .sp-coin-val{ font-family:'Press Start 2P',monospace; font-size:10px; color:#f0d080; }
         .sp-store-btn{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0e0c0; background:#3a1c08; border:2px solid #c87828; border-radius:4px; padding:5px 8px; cursor:pointer; }
+        .sp-hud-store-btn{ padding:6px 10px; white-space:nowrap; }
         .sp-store-btn:hover{ background:#5a2c10; border-color:#e8a030; }
         .sp-settings-toggle{ position:fixed; top:16px; left:76px; width:48px; height:48px; border-radius:4px; background:#2a1608; border:3px solid #c87828; color:#f0e0c0; cursor:pointer; font-size:20px; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 18px rgba(0,0,0,0.7); z-index:61; transition:left 0.4s cubic-bezier(0.34,1.3,0.64,1),transform 0.1s,border-color 0.15s; }
         .sp-settings-toggle-journal-open{ left:448px; }

@@ -4,6 +4,9 @@ Film 'n Fish is a low-poly fishing and field-journal game built with React, Vite
 
 ## Patch Notes
 
+### v1.0.1 — 2026-08-02
+Vercel Deployment 
+
 ### v1.0.0 — 2026-08-02
 First major release of Film 'n Fish
 

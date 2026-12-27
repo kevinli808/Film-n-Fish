@@ -1,80 +1,4 @@
-import { useState, useEffect, useRef } from "react";
-
-// ── Types ──────────────────────────────────────────────────────────────────
-
-type Screen = "title" | "options";
-
-interface SliderProps {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-}
-
-interface ToggleProps {
-  label: string;
-  value: boolean;
-  onChange: (v: boolean) => void;
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────────
-
-function Slider({ label, value, onChange }: SliderProps) {
-  return (
-    <div className="mb-5">
-      <div className="flex justify-between items-center mb-2">
-        <span className="text-[#e8d5a0]" style={{ fontFamily: "'VT323', monospace", fontSize: "1.4rem" }}>
-          {label}
-        </span>
-        <span className="text-[#f0a030]" style={{ fontFamily: "'VT323', monospace", fontSize: "1.4rem" }}>
-          {value}%
-        </span>
-      </div>
-      <div className="relative w-full h-3 flex items-center">
-        <div className="absolute w-full h-[3px] rounded bg-[#5a3a10]" />
-        <div
-          className="absolute h-[3px] rounded bg-[#c97c00]"
-          style={{ width: `${value}%` }}
-        />
-        <input
-          type="range"
-          min={0}
-          max={100}
-          value={value}
-          onChange={(e) => onChange(Number(e.target.value))}
-          className="absolute w-full h-3 opacity-0 cursor-pointer"
-          style={{ zIndex: 2 }}
-        />
-        <div
-          className="absolute w-4 h-4 rounded-full bg-[#f0a030] border-2 border-[#1e1000] shadow-lg pointer-events-none"
-          style={{ left: `calc(${value}% - 8px)` }}
-        />
-      </div>
-    </div>
-  );
-}
-
-function Toggle({ label, value, onChange }: ToggleProps) {
-  return (
-    <div
-      className="flex justify-between items-center px-4 py-3 rounded mb-5 cursor-pointer"
-      style={{ background: "#2a1800", border: "1px solid #5a3a10" }}
-      onClick={() => onChange(!value)}
-    >
-      <span style={{ fontFamily: "'VT323', monospace", fontSize: "1.4rem", color: "#e8d5a0" }}>
-        {label}
-      </span>
-      <div
-        className="relative w-12 h-6 rounded-full transition-colors duration-200"
-        style={{ background: value ? "#c97c00" : "#3a2800" }}
-      >
-        <div
-          className="absolute top-[3px] w-[18px] h-[18px] rounded-full bg-[#f0a030] shadow transition-all duration-200"
-          style={{ left: value ? "calc(100% - 21px)" : "3px" }}
-        />
-      </div>
-    </div>
-  );
-}
+import { useState, useEffect, type ReactNode } from "react";
 
 // ── Background Scene (SVG low-poly night landscape) ──────────────────────
 
@@ -258,123 +182,6 @@ function NightScene() {
   );
 }
 
-// ── Options overlay for the title screen ───────────────────────────────────
-// This small panel gives players a lightweight way to tweak a few basic
-// settings before entering the game. It is intentionally compact so the title
-// screen still feels quick and focused.
-
-interface OptionsSettings {
-  master: number;
-  sfx: number;
-  ambience: number;
-  firstPerson: boolean;
-  fullscreen: boolean;
-}
-
-function OptionsPanel({ onClose }: { onClose: () => void }) {
-  const [settings, setSettings] = useState<OptionsSettings>({
-    master: 70,
-    sfx: 50,
-    ambience: 40,
-    firstPerson: false,
-    fullscreen: false,
-  });
-  const [saved, setSaved] = useState(false);
-
-  const handleSave = () => {
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1800);
-  };
-
-  return (
-    <div
-      className="fixed inset-0 flex items-center justify-center"
-      style={{ zIndex: 50, background: "rgba(4,10,18,0.6)", backdropFilter: "blur(2px)" }}
-    >
-      <div
-        className="relative w-full max-w-md mx-4 rounded-lg p-6"
-        style={{
-          background: "#1a0e00",
-          border: "2px solid #c97c00",
-          boxShadow: "0 0 40px rgba(201,124,0,0.25), inset 0 0 60px rgba(0,0,0,0.5)",
-        }}
-      >
-        {/* Header */}
-        <div className="flex items-center gap-3 mb-6">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-            <circle cx="12" cy="12" r="3" stroke="#c97c00" strokeWidth="2" />
-            <path
-              d="M12 2v2M12 20v2M2 12h2M20 12h2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-              stroke="#c97c00"
-              strokeWidth="2"
-              strokeLinecap="round"
-            />
-          </svg>
-          <h2
-            style={{
-              fontFamily: "'Press Start 2P', monospace",
-              fontSize: "0.95rem",
-              color: "#f0a030",
-              letterSpacing: "0.08em",
-            }}
-          >
-            OPTIONS
-          </h2>
-        </div>
-
-        {/* Divider */}
-        <div className="w-full h-px mb-6" style={{ background: "linear-gradient(90deg, transparent, #c97c00, transparent)" }} />
-
-        {/* Controls */}
-        <Toggle label="First Person" value={settings.firstPerson} onChange={(v) => setSettings((s) => ({ ...s, firstPerson: v }))} />
-        <Toggle label="Fullscreen" value={settings.fullscreen} onChange={(v) => setSettings((s) => ({ ...s, fullscreen: v }))} />
-
-        <div className="mt-4">
-          <Slider label="Master" value={settings.master} onChange={(v) => setSettings((s) => ({ ...s, master: v }))} />
-          <Slider label="SFX" value={settings.sfx} onChange={(v) => setSettings((s) => ({ ...s, sfx: v }))} />
-          <Slider label="Ambience" value={settings.ambience} onChange={(v) => setSettings((s) => ({ ...s, ambience: v }))} />
-        </div>
-
-        {/* Divider */}
-        <div className="w-full h-px my-5" style={{ background: "linear-gradient(90deg, transparent, #c97c00, transparent)" }} />
-
-        {/* Buttons */}
-        <div className="flex gap-3">
-          <button
-            onClick={handleSave}
-            className="flex-1 py-3 rounded transition-all duration-150 active:scale-95"
-            style={{
-              fontFamily: "'Press Start 2P', monospace",
-              fontSize: "0.6rem",
-              letterSpacing: "0.08em",
-              background: saved ? "#1a4a10" : "#1e1000",
-              border: `2px solid ${saved ? "#4aaa20" : "#c97c00"}`,
-              color: saved ? "#80ee40" : "#f0a030",
-              boxShadow: saved ? "0 0 12px rgba(74,170,32,0.3)" : "0 0 8px rgba(201,124,0,0.2)",
-            }}
-          >
-            {saved ? "SAVED!" : "SAVE"}
-          </button>
-          <button
-            onClick={onClose}
-            className="flex-1 py-3 rounded transition-all duration-150 active:scale-95"
-            style={{
-              fontFamily: "'Press Start 2P', monospace",
-              fontSize: "0.6rem",
-              letterSpacing: "0.08em",
-              background: "#1e1000",
-              border: "2px solid #5a3a10",
-              color: "#a08060",
-            }}
-          >
-            CLOSE
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // ── Shared button component for the title-screen menu ────────────────────
 // The menu uses the same visual treatment for every button, but each one gets
 // a different color and action tag so the bridge layer can route it correctly.
@@ -384,11 +191,13 @@ function MenuButton({
   onClick,
   variant = "primary",
   titleAction,
+  ariaLabel,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   onClick?: () => void;
   variant?: "primary" | "secondary" | "danger";
   titleAction?: "play" | "options" | "quit";
+  ariaLabel?: string;
 }) {
   const colors = {
     primary: {
@@ -415,7 +224,6 @@ function MenuButton({
   }[variant];
 
   const [hovered, setHovered] = useState(false);
-  const content = titleAction ? null : children;
 
   return (
     <button
@@ -423,6 +231,7 @@ function MenuButton({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       data-title-action={titleAction}
+      aria-label={ariaLabel}
       className="w-full py-4 rounded transition-all duration-150 active:scale-95 relative overflow-hidden"
       style={{
         fontFamily: "'Press Start 2P', monospace",
@@ -446,7 +255,7 @@ function MenuButton({
           }}
         />
       )}
-      {content}
+      {children}
     </button>
   );
 }
@@ -522,12 +331,9 @@ function TitleLogo() {
 }
 
 // ── Title-screen entry point ─────────────────────────────────────────────
-// This component owns the opening menu flow. It switches between the main title
-// screen and the compact options panel, then hands off to the bridge component
-// when the player wants to start or reset progress.
+// The host game routes the title buttons into the actual gameplay and settings.
 
 export default function App({ onResetProgress }: { onResetProgress?: () => void }) {
-  const [screen, setScreen] = useState<Screen>("title");
   const [introVisible, setIntroVisible] = useState(false);
 
   useEffect(() => {
@@ -582,11 +388,11 @@ export default function App({ onResetProgress }: { onResetProgress?: () => void 
           <MenuButton variant="primary" titleAction="play">
             ▶ &nbsp; PLAY
           </MenuButton>
-          <MenuButton variant="secondary" titleAction="options" onClick={() => setScreen("options")}>
+          <MenuButton variant="secondary" titleAction="options">
             ⚙ &nbsp; OPTIONS
           </MenuButton>
-          <MenuButton variant="danger" titleAction="quit" onClick={onResetProgress}>
-            ✕ &nbsp; QUIT
+          <MenuButton variant="danger" titleAction="quit" onClick={onResetProgress} ariaLabel="Reset progress">
+            ↻ &nbsp; RESET PROGRESS
           </MenuButton>
         </div>
 
@@ -600,7 +406,7 @@ export default function App({ onResetProgress }: { onResetProgress?: () => void 
             letterSpacing: "0.15em",
           }}
         >
-          v1.0.2 &nbsp;·&nbsp; BETA
+          v1.1.0 &nbsp;·&nbsp; BETA
         </div>
 
         {/* Corner ornaments */}
@@ -625,9 +431,6 @@ export default function App({ onResetProgress }: { onResetProgress?: () => void 
           </svg>
         </div>
       </div>
-
-      {/* Options overlay */}
-      {screen === "options" && <OptionsPanel onClose={() => setScreen("title")} />}
     </div>
   );
 }

@@ -1,20 +1,29 @@
-import { useEffect, useRef, useState, useCallback, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState, useCallback, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import TitleScreenBridge from "./TitleScreenBridge";
+import {
+  BACKUP_SAVE_KEY,
+  DEFAULT_SETTINGS,
+  LEGACY_SAVE_KEYS,
+  SAVE_KEY,
+  loadSavedGame,
+  writeSavedGame,
+  type Creature,
+  type GameSettings,
+  type JournalPhoto,
+  type Rarity,
+  type SavedGame,
+} from "./save";
 
 // ══════════════════════════════════════════════════════════════
 // TYPES
 // ══════════════════════════════════════════════════════════════
 
 type Phase = "idle"|"charging"|"casting"|"fishing"|"bite"|"reeling"|"caught"|"snapping"|"developing";
-type Rarity = "common"|"rare"|"legendary";
 
-interface Creature { id:string; name:string; rarity:Rarity; flavor:string; weight:number }
 interface P3 { x:number; y:number; z:number; vx:number; vy:number; vz:number; life:number; maxLife:number; r:number; g:number; b:number; sz:number; type:string; trailPhase?:number; trailCurv?:number; trailTargetX?:number; trailTargetZ?:number; }
-interface FT { wx:number; wy:number; wz:number; vy:number; text:string; color:string; life:number; maxLife:number; scale:number; sx:number; sy:number }
-interface ShootingStar { x:number; y:number; angle:number; length:number; speed:number; life:number; maxLife:number; }
-
+interface FT { wx:number; wy:number; wz:number; vy:number; text:string; color:string; life:number; maxLife:number; scale:number; sx:number; sy:number; element:HTMLDivElement|null }
 interface GS {
   phase:Phase; time:number;
   chargeLevel:number; chargeStartTime:number; castAnimT:number; bobberLanded:boolean;
@@ -51,6 +60,18 @@ function pickCreature(rareboost=false,legendBoost=false):Creature {
   for(const c of pool){ r-=c.weight; if(r<=0) return c; }
   return CREATURES[0];
 }
+const SPECIES_SIZE_RANGE:Record<string,[number,number]>={
+  soggy_frog:[5,16],
+  sunset_guppy:[4,13],
+  derpy_axolotl:[14,32],
+  mossy_turtle:[18,46],
+  cosmic_koi:[28,68],
+  glitchy_duck:[22,52],
+};
+function rollCreatureSize(creature:Creature):number {
+  const [min,max]=SPECIES_SIZE_RANGE[creature.id]??[5,49];
+  return Number((min+Math.random()*(max-min)).toFixed(1));
+}
 
 // ══════════════════════════════════════════════════════════════
 // STORE
@@ -64,7 +85,7 @@ const SHOP_ITEMS:ShopItem[]=[
   {id:"bigger_net",   name:"Bigger Net",   icon:"🥅", cost:50,  desc:"Reel zone is slightly wider."},
   {id:"night_lamp",   name:"Night Lamp",   icon:"🏮", cost:40,  desc:"Brighter campfire at night."},
   {id:"ancient_rod",  name:"Ancient Rod",  icon:"⚱️", cost:100, desc:"Legendary fish appear more often."},
-  {id:"cozy_blanket", name:"Cozy Blanket", icon:"🧣", cost:20,  desc:"Nothing. Just cozy."},
+  {id:"cozy_blanket", name:"Cozy Blanket", icon:"🧣", cost:20,  desc:"Fish bite 20% sooner while you stay cozy."},
 ];
 
 // ══════════════════════════════════════════════════════════════
@@ -77,8 +98,10 @@ function mkAudio() {
   let sfxGain:GainNode|null=null;
   let ambienceGain:GainNode|null=null;
   let musicGain:GainNode|null=null;
-  let volumes={master:0.72,music:0.6,sfx:0.78,ambience:0.34};
+  let volumes={master:0.72,music:0.6,sfx:0.78,ambience:0.34,muted:false};
   let waterSounds=true;
+  let disposed=false;
+  let ambientTimer:ReturnType<typeof setTimeout>|null=null;
   const cx=()=>{
     if(!actx){
       actx=new (window.AudioContext||(window as any).webkitAudioContext)();
@@ -91,10 +114,10 @@ function mkAudio() {
   const setVolumes=(next:Partial<typeof volumes>)=>{
     volumes={...volumes,...next};
     if(masterGain&&sfxGain&&ambienceGain&&musicGain){
-      masterGain.gain.value=volumes.master;
-      sfxGain.gain.value=volumes.sfx*volumes.master;
-      ambienceGain.gain.value=volumes.ambience*volumes.master;
-      musicGain.gain.value=volumes.music*volumes.master;
+      masterGain.gain.value=volumes.muted?0:volumes.master;
+      sfxGain.gain.value=volumes.sfx;
+      ambienceGain.gain.value=volumes.ambience;
+      musicGain.gain.value=volumes.music;
     }
   };
   const O=(f:number,type:OscillatorType,dur:number,vol:number,fEnd?:number,dl=0)=>{
@@ -121,12 +144,21 @@ function mkAudio() {
       o.type="sine"; o.frequency.value=f; fl.type="lowpass"; fl.frequency.value=380;
       g.gain.value=0.014; o.connect(fl); fl.connect(g); g.connect(musicGain!); o.start();
     });
-    const crackle=()=>{ N(0.025,3000+Math.random()*2000,0.3,0.007,"highpass",0,ambienceGain); setTimeout(crackle,100+Math.random()*450); };
-    setTimeout(crackle,1200);
+    const crackle=()=>{
+      if(disposed) return;
+      N(0.025,3000+Math.random()*2000,0.3,0.007,"highpass",0,ambienceGain);
+      ambientTimer=setTimeout(crackle,100+Math.random()*450);
+    };
+    ambientTimer=setTimeout(crackle,1200);
   };
   return {
     startAmbient,
     setVolumes,
+    dispose:()=>{
+      disposed=true;
+      if(ambientTimer!==null) clearTimeout(ambientTimer);
+      if(actx) void actx.close();
+    },
     playCast:()=>{ O(130,"sine",0.38,0.22,48); N(0.2,700,0.3,0.06,"highpass"); },
     playSplash:()=>{ if(waterSounds){ N(0.14,2600,0.4,0.45); N(0.22,800,0.7,0.14); } },
     playBite:()=>{ [0,0.07,0.14].forEach((dl,i)=>O(880+i*220,"sine",0.1,0.18,undefined,dl)); },
@@ -237,34 +269,54 @@ function lerp3(a:number,b:number,t:number){return a+(b-a)*t;}
 function lerpRGB(a:RGB3,b:RGB3,t:number):RGB3{return[lerp3(a[0],b[0],t),lerp3(a[1],b[1],t),lerp3(a[2],b[2],t)];}
 function hexToRGB3(h:number):RGB3{return[(h>>16)&255,(h>>8)&255,h&255];}
 function rgb3Hex([r,g,b]:RGB3):number{return((r|0)<<16)|((g|0)<<8)|(b|0);}
-function rgb3Css([r,g,b]:RGB3):string{return`rgb(${r|0},${g|0},${b|0})`;}
+interface DayKF {
+  t:number;sTop:RGB3;sUp:RGB3;sMid:RGB3;sBot:RGB3;
+  ambC:RGB3;ambI:number;hemiSky:RGB3;hemiGround:RGB3;hemiI:number;
+  sunC:RGB3;sunI:number;sx:number;sy:number;sz:number;
+  fogC:RGB3;fogD:number;waterC:RGB3;starOp:number;exposure:number;foam:number;caustics:number;glint:number;
+  mist:number;rays:number;fireflies:number;lantern:number;pollen:number;leafGlow:number;clouds:number;
+  sunDisc:number;sunScreenX:number;sunScreenY:number;moonDisc:number;moonScreenX:number;moonScreenY:number;
+  moonX:number;moonY:number;moonZ:number;
+  shadowRadius:number;
+}
 
-interface DayKF{t:number;sTop:RGB3;sUp:RGB3;sMid:RGB3;sBot:RGB3;ambC:RGB3;ambI:number;sunC:RGB3;sunI:number;sx:number;sy:number;sz:number;fogC:RGB3;starOp:number;}
 const DAY_KF:DayKF[]=[
-  {t:0.00,sTop:[2,5,16],  sUp:[4,9,21],   sMid:[6,14,32],   sBot:[8,16,36],   ambC:[60,80,140],ambI:0.62,sunC:[160,190,255],sunI:0.9, sx:-10,sy:20,sz:-4,  fogC:[14,22,44],  starOp:1.0},
-  {t:0.20,sTop:[5,8,18],  sUp:[12,10,38], sMid:[18,10,44],  sBot:[24,12,52],  ambC:[55,65,120],ambI:0.55,sunC:[140,160,230],sunI:0.75,sx:-14,sy:16,sz:-8,  fogC:[12,18,38], starOp:0.85},
-  {t:0.27,sTop:[7,8,14],  sUp:[24,14,36], sMid:[180,52,20], sBot:[228,88,48], ambC:[50,25,16], ambI:0.55,sunC:[255,120,48],sunI:1.2,  sx:-16,sy:6, sz:-8,  fogC:[30,14,18], starOp:0.3},
-  {t:0.35,sTop:[10,18,42],sUp:[28,48,90], sMid:[90,130,170],sBot:[220,168,90],ambC:[200,160,100],ambI:0.65,sunC:[255,210,130],sunI:1.8,sx:-12,sy:14,sz:-6,fogC:[40,70,110],starOp:0.0},
-  {t:0.50,sTop:[26,72,136],sUp:[48,110,190],sMid:[100,160,210],sBot:[160,200,230],ambC:[255,248,220],ambI:0.95,sunC:[255,250,230],sunI:2.3,sx:5,sy:26,sz:-8,fogC:[80,140,190],starOp:0.0},
-  {t:0.65,sTop:[14,40,80],sUp:[38,78,158],sMid:[80,140,190],sBot:[220,195,100],ambC:[255,220,160],ambI:0.8, sunC:[255,210,140],sunI:2.0,sx:16,sy:14,sz:6,  fogC:[70,110,160],starOp:0.0},
-  {t:0.73,sTop:[8,6,14],  sUp:[28,10,40], sMid:[148,48,18], sBot:[230,84,36], ambC:[255,96,48], ambI:0.55,sunC:[255,80,30], sunI:1.6,  sx:20,sy:7, sz:8,   fogC:[50,20,30], starOp:0.1},
-  {t:0.83,sTop:[5,4,8],   sUp:[14,6,22],  sMid:[50,10,22],  sBot:[80,14,28],  ambC:[62,72,130],ambI:0.58,sunC:[150,170,240],sunI:0.82,sx:-6,sy:18,sz:-4,  fogC:[12,16,36], starOp:0.65},
-  {t:1.00,sTop:[2,5,16],  sUp:[4,9,21],   sMid:[6,14,32],   sBot:[8,16,36],   ambC:[60,80,140],ambI:0.62,sunC:[160,190,255],sunI:0.9, sx:-10,sy:20,sz:-4,  fogC:[14,22,44],  starOp:1.0},
+  {t:0.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.72,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.46,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:24,moonScreenY:24,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
+  {t:0.250,sTop:[42,47,92],sUp:[111,101,145],sMid:[224,145,139],sBot:[255,194,156],ambC:[246,163,139],ambI:0.78,hemiSky:[157,163,207],hemiGround:[94,73,73],hemiI:0.53,sunC:[255,173,128],sunI:1.7,sx:-16,sy:7,sz:-8,fogC:[231,169,158],fogD:0.016,waterC:[184,166,141],starOp:0.22,exposure:1.05,foam:0.68,caustics:0.16,glint:0.46,mist:1,rays:0.6,fireflies:0.12,lantern:0.72,pollen:0.08,leafGlow:0.36,clouds:0.24,sunDisc:0.95,sunScreenX:20,sunScreenY:69,moonDisc:0.28,moonScreenX:81,moonScreenY:26,moonX:-18,moonY:5,moonZ:-12,shadowRadius:2.6},
+  {t:0.380,sTop:[39,103,177],sUp:[91,162,213],sMid:[165,207,225],sBot:[203,220,207],ambC:[207,236,211],ambI:0.84,hemiSky:[151,204,231],hemiGround:[88,119,72],hemiI:0.64,sunC:[255,232,190],sunI:1.9,sx:-10,sy:17,sz:-8,fogC:[139,185,185],fogD:0.009,waterC:[77,154,164],starOp:0,exposure:1.1,foam:0.5,caustics:0.36,glint:0.52,mist:0.08,rays:0.32,fireflies:0,lantern:0.1,pollen:1,leafGlow:0.92,clouds:0.52,sunDisc:1,sunScreenX:38,sunScreenY:35,moonDisc:0,moonScreenX:78,moonScreenY:23,moonX:-14,moonY:-5,moonZ:-15,shadowRadius:1.2},
+  {t:0.500,sTop:[38,109,199],sUp:[101,176,228],sMid:[175,217,236],sBot:[203,226,216],ambC:[230,246,231],ambI:0.92,hemiSky:[176,218,242],hemiGround:[101,130,81],hemiI:0.72,sunC:[255,250,228],sunI:2.2,sx:5,sy:27,sz:-8,fogC:[163,205,212],fogD:0.006,waterC:[72,151,190],starOp:0,exposure:1.08,foam:0.58,caustics:0.65,glint:0.82,mist:0,rays:0.12,fireflies:0,lantern:0.08,pollen:0.3,leafGlow:0.54,clouds:0.42,sunDisc:1,sunScreenX:52,sunScreenY:16,moonDisc:0,moonScreenX:80,moonScreenY:22,moonX:6,moonY:-18,moonZ:-10,shadowRadius:0.8},
+  {t:0.650,sTop:[51,68,117],sUp:[142,132,160],sMid:[232,164,122],sBot:[255,197,132],ambC:[255,188,142],ambI:0.77,hemiSky:[218,170,137],hemiGround:[101,84,67],hemiI:0.59,sunC:[255,184,112],sunI:1.9,sx:16,sy:12,sz:6,fogC:[207,150,122],fogD:0.012,waterC:[151,106,81],starOp:0,exposure:1.06,foam:0.48,caustics:0.32,glint:0.62,mist:0.22,rays:0.46,fireflies:0.18,lantern:0.38,pollen:0.55,leafGlow:0.67,clouds:0.45,sunDisc:1,sunScreenX:71,sunScreenY:42,moonDisc:0,moonScreenX:18,moonScreenY:24,moonX:18,moonY:-6,moonZ:3,shadowRadius:2.8},
+  {t:0.750,sTop:[30,36,89],sUp:[101,77,136],sMid:[215,118,121],sBot:[247,148,105],ambC:[235,145,159],ambI:0.61,hemiSky:[130,115,176],hemiGround:[72,63,83],hemiI:0.47,sunC:[255,144,116],sunI:1.15,sx:20,sy:6,sz:8,fogC:[116,83,132],fogD:0.014,waterC:[64,91,129],starOp:0.2,exposure:0.98,foam:0.4,caustics:0.2,glint:0.48,mist:0.48,rays:0.12,fireflies:0.62,lantern:0.82,pollen:0.18,leafGlow:0.12,clouds:0.22,sunDisc:0.88,sunScreenX:87,sunScreenY:70,moonDisc:0.32,moonScreenX:17,moonScreenY:26,moonX:16,moonY:5,moonZ:8,shadowRadius:2.2},
+  {t:0.875,sTop:[8,16,40],sUp:[14,30,64],sMid:[29,51,84],sBot:[49,68,92],ambC:[81,111,162],ambI:0.73,hemiSky:[55,82,141],hemiGround:[39,48,56],hemiI:0.46,sunC:[161,190,255],sunI:0.2,sx:-8,sy:15,sz:-5,fogC:[25,41,69],fogD:0.010,waterC:[20,51,78],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.28,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:73,moonScreenY:23,moonX:8,moonY:5,moonZ:12,shadowRadius:1.8},
+  {t:1.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.72,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.46,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:24,moonScreenY:24,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
 ];
+const WATER_RIM_HIGHLIGHT=new THREE.Color(0xc3f1de);
+const CLOUD_NEUTRAL=new THREE.Color(0xffffff);
 
 function getDayState(t:number){
   let lo=DAY_KF[0],hi=DAY_KF[DAY_KF.length-1];
   for(let i=0;i<DAY_KF.length-1;i++){if(t>=DAY_KF[i].t&&t<=DAY_KF[i+1].t){lo=DAY_KF[i];hi=DAY_KF[i+1];break;}}
-  const f=(hi.t===lo.t)?0:Math.max(0,Math.min(1,(t-lo.t)/(hi.t-lo.t)));
+  const linear=(hi.t===lo.t)?0:Math.max(0,Math.min(1,(t-lo.t)/(hi.t-lo.t)));
+  const f=linear*linear*(3-2*linear);
   const lr=(a:RGB3,b:RGB3)=>lerpRGB(a,b,f);
   const ln=(a:number,b:number)=>lerp3(a,b,f);
+  const sTop=lr(lo.sTop,hi.sTop),sUp=lr(lo.sUp,hi.sUp),sMid=lr(lo.sMid,hi.sMid),sBot=lr(lo.sBot,hi.sBot);
+  const sunC=lr(lo.sunC,hi.sunC);
+  const sunDisc=ln(lo.sunDisc,hi.sunDisc),moonDisc=ln(lo.moonDisc,hi.moonDisc);
   return{
-    skyGrad:`linear-gradient(to bottom,${rgb3Css(lr(lo.sTop,hi.sTop))} 0%,${rgb3Css(lr(lo.sUp,hi.sUp))} 28%,${rgb3Css(lr(lo.sMid,hi.sMid))} 65%,${rgb3Css(lr(lo.sBot,hi.sBot))} 100%)`,
+    skyTop:rgb3Hex(sTop),skyUp:rgb3Hex(sUp),skyMid:rgb3Hex(sMid),skyBot:rgb3Hex(sBot),
     starOp:ln(lo.starOp,hi.starOp),
     ambCol:rgb3Hex(lr(lo.ambC,hi.ambC)), ambInt:ln(lo.ambI,hi.ambI),
+    hemiSky:rgb3Hex(lr(lo.hemiSky,hi.hemiSky)),hemiGround:rgb3Hex(lr(lo.hemiGround,hi.hemiGround)),hemiInt:ln(lo.hemiI,hi.hemiI),
     sunCol:rgb3Hex(lr(lo.sunC,hi.sunC)), sunInt:ln(lo.sunI,hi.sunI),
     sunX:ln(lo.sx,hi.sx), sunY:ln(lo.sy,hi.sy), sunZ:ln(lo.sz,hi.sz),
-    fogCol:rgb3Hex(lr(lo.fogC,hi.fogC)),
+    fogCol:rgb3Hex(lr(lo.fogC,hi.fogC)),fogDensity:ln(lo.fogD,hi.fogD),
+    waterCol:rgb3Hex(lr(lo.waterC,hi.waterC)),exposure:ln(lo.exposure,hi.exposure),
+    foam:ln(lo.foam,hi.foam),caustics:ln(lo.caustics,hi.caustics),glint:ln(lo.glint,hi.glint),
+    mist:ln(lo.mist,hi.mist),rays:ln(lo.rays,hi.rays),fireflies:ln(lo.fireflies,hi.fireflies),
+    lantern:ln(lo.lantern,hi.lantern),pollen:ln(lo.pollen,hi.pollen),leafGlow:ln(lo.leafGlow,hi.leafGlow),clouds:ln(lo.clouds,hi.clouds),
+    sunDisc,moonDisc,shadowRadius:ln(lo.shadowRadius,hi.shadowRadius),
+    moonX:ln(lo.moonX,hi.moonX),moonY:ln(lo.moonY,hi.moonY),moonZ:ln(lo.moonZ,hi.moonZ),
   };
 }
 
@@ -284,6 +336,9 @@ const MAP_BOUNDS={minX:-30,maxX:30,minZ:-36,maxZ:12};
 const FISH_LINE_MAX_DISTANCE=28.0; // long enough to walk far from the pond before the line snaps
 function isDockArea(x:number,z:number,pad=0){
   return x>=-1.45-pad && x<=1.45+pad && z>=-1.75-pad && z<=2.85+pad;
+}
+function isNearTent():boolean {
+  return Math.hypot(CHAR_POS.x+7.2,CHAR_POS.z-3.0)<=3.5;
 }
 function pointInPolygon(x:number,z:number,poly:[number,number][]) {
   const ptX=x;
@@ -372,7 +427,8 @@ function getTerrainHeight(x:number,z:number){
   }
   return y;
 }
-const CHAR_POS   = new THREE.Vector3(-2.2, getTerrainHeight(-2.2,3.0)-0.22, 3.0);
+const CHAR_FOOT_HEIGHT=0.48;
+const CHAR_POS   = new THREE.Vector3(-2.2, getTerrainHeight(-2.2,3.0)-CHAR_FOOT_HEIGHT, 3.0);
 
 // ══════════════════════════════════════════════════════════════
 // THREE.JS SCENE BUILDER
@@ -403,40 +459,23 @@ function clampToMap(x:number,z:number){
   };
 }
 
-function normalizeAngle(angle:number){
-  return Math.atan2(Math.sin(angle),Math.cos(angle));
-}
-
-function findNearbySafeSpot(x:number,z:number){
-  const maxRadius = 10;
-  const steps = 16;
-  for(let radius=1; radius<=maxRadius; radius += 1){
-    for(let i=0; i<steps; i++){
-      const angle = (Math.PI * 2 * i) / steps;
-      const candidateX = x + Math.cos(angle) * radius;
-      const candidateZ = z + Math.sin(angle) * radius;
-      const clamped = clampToMap(candidateX, candidateZ);
-      if(onLand(clamped.x, clamped.z, 0.35)){
-        return clamped;
-      }
-    }
-  }
-  return {x,z};
-}
-
 function buildScene(container:HTMLDivElement) {
   const W=window.innerWidth, H=window.innerHeight;
-  const renderer=new THREE.WebGLRenderer({ antialias:true, alpha:true });
+  const worldColliders:{x:number;z:number;radius:number}[]=[];
+  const contactShadowSpots:{x:number;z:number;radiusX:number;radiusZ:number}[]=[];
+  const addGroundContact=(x:number,z:number,radiusX:number,radiusZ=radiusX)=>{
+    contactShadowSpots.push({x,z,radiusX,radiusZ});
+  };
+  const renderer=new THREE.WebGLRenderer({ antialias:true, alpha:true, preserveDrawingBuffer:true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
   renderer.setSize(W,H);
-  renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
-  renderer.toneMapping=THREE.LinearToneMapping; renderer.toneMappingExposure=1.0;
+  renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFShadowMap;
+  renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.08;
   container.appendChild(renderer.domElement);
-  Object.assign(renderer.domElement.style,{position:"absolute",inset:"0",width:"100%",height:"100%",pointerEvents:"none"});
+  Object.assign(renderer.domElement.style,{position:"absolute",inset:"0",width:"100%",height:"100%",pointerEvents:"auto"});
 
   const scene=new THREE.Scene();
-  // Night fog — deep navy
-  scene.fog=new THREE.FogExp2(0x08101e,0.013);
+  scene.fog=new THREE.FogExp2(0x8bb9b8,0.009);
 
   const camera=new THREE.PerspectiveCamera(52,W/H,0.1,300);
   camera.position.set(0,15,22);
@@ -474,28 +513,136 @@ function buildScene(container:HTMLDivElement) {
   starField.add(starPoints);
   scene.add(starField);
 
+  const skyUniforms={
+    uSkyTop:{value:new THREE.Color()},
+    uSkyUp:{value:new THREE.Color()},
+    uSkyMid:{value:new THREE.Color()},
+    uSkyBot:{value:new THREE.Color()},
+    uSunDirection:{value:new THREE.Vector3(0,1,0)},
+    uSunColor:{value:new THREE.Color(0xffe8be)},
+    uSunGlow:{value:0},
+    uMoonDirection:{value:new THREE.Vector3(0,1,0)},
+    uMoonGlow:{value:0},
+  };
+  const skyMaterial=new THREE.ShaderMaterial({
+    uniforms:skyUniforms,
+    vertexShader:`varying vec3 vWorldDirection;
+      void main(){
+        vec4 worldPosition=modelMatrix*vec4(position,1.0);
+        vWorldDirection=normalize(worldPosition.xyz);
+        gl_Position=projectionMatrix*viewMatrix*worldPosition;
+      }`,
+    fragmentShader:`uniform vec3 uSkyTop;
+      uniform vec3 uSkyUp;
+      uniform vec3 uSkyMid;
+      uniform vec3 uSkyBot;
+      uniform vec3 uSunDirection;
+      uniform vec3 uSunColor;
+      uniform float uSunGlow;
+      uniform vec3 uMoonDirection;
+      uniform float uMoonGlow;
+      varying vec3 vWorldDirection;
+      void main(){
+        vec3 direction=normalize(vWorldDirection);
+        float height=direction.y;
+        vec3 color=mix(uSkyBot,uSkyMid,smoothstep(-0.12,0.18,height));
+        color=mix(color,uSkyUp,smoothstep(0.18,0.58,height));
+        color=mix(color,uSkyTop,smoothstep(0.58,0.98,height));
+        float sunHalo=pow(max(dot(direction,normalize(uSunDirection)),0.0),180.0)*uSunGlow;
+        float moonHalo=pow(max(dot(direction,normalize(uMoonDirection)),0.0),240.0)*uMoonGlow;
+        color+=uSunColor*sunHalo*0.22+vec3(0.42,0.58,0.82)*moonHalo*0.15;
+        gl_FragColor=vec4(color,1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    side:THREE.BackSide,
+    depthWrite:false,
+    toneMapped:false,
+  });
+  const skyDome=new THREE.Mesh(new THREE.SphereGeometry(220,48,32),skyMaterial);
+  skyDome.renderOrder=-2;
+  skyDome.frustumCulled=false;
+  scene.add(skyDome);
+
+  const sunDisc=new THREE.Mesh(
+      new THREE.SphereGeometry(1.5,20,14),
+    new THREE.MeshBasicMaterial({color:0xffe9b6,toneMapped:false})
+  );
+  const sunGlow=new THREE.Mesh(
+      new THREE.SphereGeometry(4.5,16,12),
+    new THREE.MeshBasicMaterial({color:0xffd3a0,transparent:true,opacity:0.16,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false})
+  );
+  const moonDisc=new THREE.Mesh(
+    new THREE.SphereGeometry(1.35,18,12),
+    new THREE.MeshBasicMaterial({color:0xe1edff,toneMapped:false})
+  );
+  const moonGlow=new THREE.Mesh(
+    new THREE.SphereGeometry(3.4,16,12),
+    new THREE.MeshBasicMaterial({color:0x9fc9ff,transparent:true,opacity:0.09,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false})
+  );
+  scene.add(sunDisc,sunGlow,moonDisc,moonGlow);
+
+  const cloudShape=new THREE.Shape();
+  cloudShape.moveTo(-2.8,-0.1);cloudShape.lineTo(-2.2,0.28);cloudShape.lineTo(-1.25,0.2);
+  cloudShape.lineTo(-0.65,0.78);cloudShape.lineTo(0.1,0.3);cloudShape.lineTo(0.95,0.56);
+  cloudShape.lineTo(1.55,0.15);cloudShape.lineTo(2.6,0.05);cloudShape.lineTo(2.25,-0.25);
+  cloudShape.lineTo(-2.35,-0.3);cloudShape.closePath();
+  const cloudGeometry=new THREE.ShapeGeometry(cloudShape);
+  const cloudMaterials=[0,1,2].map(()=>new THREE.MeshBasicMaterial({
+    color:0xf7eee4,transparent:true,opacity:0.12,depthWrite:false,side:THREE.DoubleSide,toneMapped:false,
+  }));
+  const makeSkyCloud=(x:number,y:number,z:number,scale:number,index:number)=>{
+    const direction=new THREE.Vector3(x,y,z).normalize();
+    const cloud=new THREE.Mesh(cloudGeometry,cloudMaterials[index]);
+    cloud.position.copy(direction).multiplyScalar(92);
+    cloud.lookAt(0,0,0);
+    cloud.scale.setScalar(scale);
+    cloud.renderOrder=1;
+    scene.add(cloud);
+    return cloud;
+  };
+  const skyClouds=[
+    makeSkyCloud(-0.72,0.34,-0.6,1.4,0),
+    makeSkyCloud(0.15,0.46,-0.87,1.05,1),
+    makeSkyCloud(0.82,0.29,0.48,0.82,2),
+  ];
+
   // ── Orbit controls ────────────────────────────────────────
   const controls=new OrbitControls(camera, container);
   controls.mouseButtons={ LEFT:null as any, MIDDLE:THREE.MOUSE.DOLLY, RIGHT:THREE.MOUSE.ROTATE };
-  controls.touches={ ONE:null as any, TWO:THREE.TOUCH.DOLLY_ROTATE };
+  controls.touches={ ONE:THREE.TOUCH.ROTATE, TWO:THREE.TOUCH.DOLLY_ROTATE };
   controls.enableDamping=true; controls.dampingFactor=0.08;
-  controls.minDistance=6; controls.maxDistance=50;
+  controls.minDistance=6; controls.maxDistance=28;
   controls.minPolarAngle=0.12; controls.maxPolarAngle=Math.PI*0.44;
   controls.target.set(0,0,-3);
 
   // ── Lights (animated by day/night cycle) ──────────────────
-  const ambientLight=new THREE.AmbientLight(0x3c5088,0.62);
+  const ambientLight=new THREE.AmbientLight(0xcfead3,0.84);
   scene.add(ambientLight);
-  const sun=new THREE.DirectionalLight(0xa0b8ff,0.9);
-  sun.position.set(-10,20,-4); sun.castShadow=true;
+  const sun=new THREE.DirectionalLight(0xffe8be,1.9);
+  sun.position.set(-10,17,-8); sun.castShadow=true; sun.shadow.bias=-0.0001; sun.shadow.normalBias=0.01;
   sun.shadow.mapSize.set(1024,1024);
   sun.shadow.camera.near=0.1; sun.shadow.camera.far=100;
-  sun.shadow.camera.left=-28; sun.shadow.camera.right=28; sun.shadow.camera.top=28; sun.shadow.camera.bottom=-28;
+  sun.shadow.camera.left=-36; sun.shadow.camera.right=36; sun.shadow.camera.top=36; sun.shadow.camera.bottom=-36;
   scene.add(sun);
-  const hemiLight=new THREE.HemisphereLight(0x6080c0,0x1a2a14,0.4);
+  const hemiLight=new THREE.HemisphereLight(0x97ccee,0x587748,0.64);
   scene.add(hemiLight);
 
   const fm=(c:number,flat=true)=>new THREE.MeshLambertMaterial({color:c,flatShading:flat});
+  const canopyBases=[0x253f2b,0x1d3526,0x172d22,0x13271f];
+  const canopyMaterials=canopyBases.map(color=>new THREE.MeshLambertMaterial({
+    color:0xffffff,vertexColors:true,flatShading:true,emissive:new THREE.Color(0x527746),emissiveIntensity:0.04,
+  }));
+  const treeWindTime={value:0};
+  canopyMaterials.forEach(material=>{
+    material.onBeforeCompile=shader=>{
+      shader.uniforms.uTreeWindTime=treeWindTime;
+      shader.vertexShader=shader.vertexShader
+        .replace("#include <common>","#include <common>\nuniform float uTreeWindTime;")
+        .replace("#include <begin_vertex>","#include <begin_vertex>\ntransformed.x += sin(uTreeWindTime * 0.42 + modelMatrix[3].x * 0.25 + modelMatrix[3].z * 0.14 + position.y * 1.7) * max(position.y, 0.0) * 0.0035;");
+    };
+    material.customProgramCacheKey=()=>"film-n-fish-canopy-wind-v1";
+  });
 
   // ── Terrain (organic valley floor) ───────────────────────
   // Pond centre & radii used for slope math
@@ -539,7 +686,7 @@ function buildScene(container:HTMLDivElement) {
     } else {
       c.copy(grass).lerp(moss,0.2+pattern*0.18);
     }
-    c.offsetHSL(0,0,waterBlend*0.02 - 0.015 + (pattern-0.5)*0.01);
+    c.offsetHSL((pattern-0.5)*0.035,0,waterBlend*0.025 - 0.018 + (pattern-0.5)*0.035);
     colors[i*3]=c.r; colors[i*3+1]=c.g; colors[i*3+2]=c.b;
   }
   terrGeo.setAttribute("color",new THREE.BufferAttribute(colors,3));
@@ -590,52 +737,68 @@ function buildScene(container:HTMLDivElement) {
   // ── Pine tree groves (natural clusters, not ring) ─────────
   const makePine=(x:number,z:number,h:number,tilt=0,ry=0)=>{
     const g=new THREE.Group();
-    const trunk=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.14,h*0.3,5),fm(0x3a2010));
+    const variation=Math.sin(x*1.73+z*0.83);
+    const trunkColor=new THREE.Color(0x3a2010).offsetHSL(variation*0.012,0,variation*0.025);
+    const trunk=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.14,h*0.3,5),fm(trunkColor.getHex()));
     trunk.position.y=h*0.15; g.add(trunk);
     let yOff=h*0.3,prevR=h*0.44;
     for(let t=0;t<4;t++){
       const th=h*0.4*(1-t*0.2),tr=prevR*(1-t*0.24);
-      const tier=new THREE.Mesh(new THREE.ConeGeometry(tr,th,7,1),fm(t<2?0x122018:0x0c1610));
+      const tierGeo=new THREE.ConeGeometry(tr,th,7,1);
+      const tierColor=new THREE.Color(canopyBases[t]).offsetHSL(variation*0.018,0,variation*0.035);
+      const tierColors=new Float32Array(tierGeo.attributes.position.count*3);
+      for(let i=0;i<tierGeo.attributes.position.count;i++){
+        tierColors[i*3]=tierColor.r;tierColors[i*3+1]=tierColor.g;tierColors[i*3+2]=tierColor.b;
+      }
+      tierGeo.setAttribute("color",new THREE.BufferAttribute(tierColors,3));
+      const tier=new THREE.Mesh(tierGeo,canopyMaterials[t]);
       tier.position.y=yOff+th*0.36; yOff+=th*0.52; prevR=tr; g.add(tier);
     }
-    g.position.set(x,0,z); g.rotation.set(0,ry,tilt); return g;
+    g.position.set(x,getTerrainHeight(x,z),z); g.rotation.set(0,ry,tilt);
+    g.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+    return g;
+  };
+  const addPine=(x:number,z:number,h:number,tilt=0,ry=0)=>{
+    scene.add(makePine(x,z,h,tilt,ry));
+    addGroundContact(x,z,0.62,0.52);
+    worldColliders.push({x,z,radius:0.48});
   };
 
   // Grove 1: NW bank (large dense grove)
   [[-10,3],[-12,6],[-11,10],[-13,3],[-14,7],[-10,11],[-8,12]].forEach(([x,z],i)=>{
-    if(onLand(x,z,1.5)) scene.add(makePine(x,z,4+Math.random()*3,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,1.5)) addPine(x,z,4+Math.random()*3,0.03*(Math.random()-0.5),Math.random()*Math.PI*2);
   });
   // Grove 2: NE bank
   [[8,4],[10,2],[12,5],[9,7],[11,9],[7,6],[14,4],[13,8]].forEach(([x,z])=>{
-    if(onLand(x,z,1.5)) scene.add(makePine(x,z,3.5+Math.random()*2.5,0.03*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,1.5)) addPine(x,z,3.5+Math.random()*2.5,0.03*(Math.random()-0.5),Math.random()*Math.PI*2);
   });
   // Grove 3: Far grass field (opposite side of pond)
   [[-6,14],[-2,15],[2,16],[6,15],[-10,13],[-4,17],[4,18],[8,16],[-8,16],[0,18],[-12,12],[10,14],[-14,14],[12,15]].forEach(([x,z])=>{
-    if(onLand(x,z,1.5)) scene.add(makePine(x,z,3.5+Math.random()*2.8,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,1.5)) addPine(x,z,3.5+Math.random()*2.8,0.025*(Math.random()-0.5),Math.random()*Math.PI*2);
   });
   // Grove 4: Deep behind pond
   [[-5,-14],[-3,-15],[0,-16],[3,-15],[5,-14],[-7,-13],[6,-13],[-2,-17],[2,-17],[-4,-16],[4,-16]].forEach(([x,z])=>{
-    if(onLand(x,z,1)) scene.add(makePine(x,z,5+Math.random()*3.5,0.025*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,1)) addPine(x,z,5+Math.random()*3.5,0.025*(Math.random()-0.5),Math.random()*Math.PI*2);
   });
   // Additional field trees away from the mountain ridge
   for(let i=0;i<24;i++){
     const x=(Math.random()-0.5)*36;
     const z=12+Math.random()*14;
     const height=2.8+Math.random()*3.2;
-    if(onLand(x,z,0.8)) scene.add(makePine(x,z,height,0.02*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,0.8)) addPine(x,z,height,0.02*(Math.random()-0.5),Math.random()*Math.PI*2);
   }
   // Sparse trees along ridges and farther away from shore
   for(let i=0;i<14;i++){
     const x=(Math.random()-0.5)*28, z=-12-Math.random()*8;
-    if(onLand(x,z,0)) scene.add(makePine(x,z,3+Math.random()*3,0.02*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,0)) addPine(x,z,3+Math.random()*3,0.02*(Math.random()-0.5),Math.random()*Math.PI*2);
   }
   for(let i=0;i<18;i++){
     const x=(Math.random()-0.5)*34, z=-16-Math.random()*16;
-    if(onLand(x,z,0)) scene.add(makePine(x,z,2.4+Math.random()*2.8,0.015*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,0)) addPine(x,z,2.4+Math.random()*2.8,0.015*(Math.random()-0.5),Math.random()*Math.PI*2);
   }
   for(let i=0;i<12;i++){
     const x=(Math.random()-0.5)*24, z=-22-Math.random()*10;
-    if(onLand(x,z,0)) scene.add(makePine(x,z,1.8+Math.random()*1.8,0.01*(Math.random()-0.5),Math.random()*Math.PI*2));
+    if(onLand(x,z,0)) addPine(x,z,1.8+Math.random()*1.8,0.01*(Math.random()-0.5),Math.random()*Math.PI*2);
   }
 
   // ── Shore dressing ────────────────────────────────────────
@@ -649,23 +812,32 @@ function buildScene(container:HTMLDivElement) {
     stem.position.y=0.11; g.add(stem);
     const bloom=new THREE.Mesh(new THREE.SphereGeometry(0.055+Math.random()*0.045,6,4),fm(flowerColors[i%6]));
     bloom.position.y=0.26+Math.random()*0.1; g.add(bloom);
-    g.position.set(fx,0,fz); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+    g.position.set(fx,getTerrainHeight(fx,fz),fz); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+    addGroundContact(fx,fz,0.16);
   }
   // Shore rocks
   for(let i=0;i<28;i++){
     const a=i/28*Math.PI*2,d=9.4+Math.random()*2;
     const rx=PCX+Math.cos(a)*d, rz=PCZ+Math.sin(a)*d*(PRZ/PRX);
-    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(0.1+Math.random()*0.3,0),fm(0x706860));
-    rock.position.set(rx,-0.05,rz); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
+    const radius=0.1+Math.random()*0.3;
+    const rockColor=new THREE.Color(0x706860).offsetHSL((Math.random()-0.5)*0.06,0,(Math.random()-0.5)*0.12);
+    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(radius,0),fm(rockColor.getHex()));
+    rock.position.set(rx,getTerrainHeight(rx,rz)+radius*0.82,rz); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
     rock.castShadow=true; scene.add(rock);
+    addGroundContact(rx,rz,radius*1.2);
+    worldColliders.push({x:rx,z:rz,radius:radius+0.1});
   }
   // Farther meadow rocks and boulders for depth
   for(let i=0;i<40;i++){
     const x=(Math.random()-0.5)*34, z=-14-Math.random()*18;
     if(!onLand(x,z,0.8)) continue;
-    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(0.16+Math.random()*0.34,0),fm(0x62584b));
-    rock.position.set(x,-0.04+Math.random()*0.06,z); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0);
+    const radius=0.16+Math.random()*0.34;
+    const rockColor=new THREE.Color(0x62584b).offsetHSL((Math.random()-0.5)*0.06,0,(Math.random()-0.5)*0.14);
+    const rock=new THREE.Mesh(new THREE.DodecahedronGeometry(radius,0),fm(rockColor.getHex()));
+    rock.position.set(x,getTerrainHeight(x,z)+radius*0.82,z); rock.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0);
     rock.castShadow=true; scene.add(rock);
+    addGroundContact(x,z,radius*1.2);
+    worldColliders.push({x,z,radius:radius+0.1});
   }
   // Wide meadow flowers for distance variation
   for(let i=0;i<60;i++){
@@ -676,16 +848,20 @@ function buildScene(container:HTMLDivElement) {
     stem.position.y=0.08; g.add(stem);
     const bloom=new THREE.Mesh(new THREE.BoxGeometry(0.08+Math.random()*0.04,0.06,0.08+Math.random()*0.04),fm(flowerColors[i%6]));
     bloom.position.y=0.18; g.add(bloom);
-    g.position.set(x,0,z); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+    g.position.set(x,getTerrainHeight(x,z),z); g.rotation.y=Math.random()*Math.PI*2; scene.add(g);
+    addGroundContact(x,z,0.14);
   }
   // Boulders on the land
   for(let i=0;i<10;i++){
     const a=Math.random()*Math.PI*2, d=12+Math.random()*5;
     const bx=PCX+Math.cos(a)*d, bz=PCZ+Math.sin(a)*d;
     if(!onLand(bx,bz,1)) continue;
-    const b=new THREE.Mesh(new THREE.DodecahedronGeometry(0.35+Math.random()*0.6,0),fm(0x646058));
-    b.position.set(bx,0.18,bz); b.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
+    const radius=0.35+Math.random()*0.6;
+    const b=new THREE.Mesh(new THREE.DodecahedronGeometry(radius,0),fm(0x646058));
+    b.position.set(bx,getTerrainHeight(bx,bz)+radius*0.82,bz); b.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
     b.castShadow=true; scene.add(b);
+    addGroundContact(bx,bz,radius*1.2);
+    worldColliders.push({x:bx,z:bz,radius:radius+0.1});
   }
 
   // ── Pond bed ──────────────────────────────────────────────
@@ -721,22 +897,43 @@ function buildScene(container:HTMLDivElement) {
   const waterGeoPlane=new THREE.ShapeGeometry(pondShape,20);
   waterGeoPlane.rotateX(-Math.PI/2);
   const waterBaseY=new Float32Array(waterGeoPlane.attributes.position.count).fill(0);
-  const waterMesh=new THREE.Mesh(waterGeoPlane,new THREE.MeshPhongMaterial({
+  const waterUniforms={
+    uPondTime:{value:0},
+    uPondWave:{value:0.018},
+    uPondFoam:{value:0.35},
+    uPondCaustics:{value:0.28},
+    uPondRimColor:{value:new THREE.Color(0xb7e8df)},
+    uPondGlintColor:{value:new THREE.Color(0xfff0c4)},
+    uPondSunDirection:{value:new THREE.Vector3(0,1,0)},
+  };
+  const waterMaterial=new THREE.MeshPhongMaterial({
     color:0x1e5ab4,
-    shininess:60,
-    specular:new THREE.Color(0x80b8e8),
+    shininess:76,
+    specular:new THREE.Color(0xa8dce2),
     transparent:true,
-    opacity:0.90,
+    opacity:0.94,
     flatShading:false,
     side:THREE.FrontSide,
-  }));
+  });
+  waterMaterial.onBeforeCompile=(shader)=>{
+    Object.assign(shader.uniforms,waterUniforms);
+    shader.vertexShader=shader.vertexShader
+      .replace("#include <common>","#include <common>\nvarying vec3 vPondWorldPosition;\nuniform float uPondTime;\nuniform float uPondWave;")
+      .replace("#include <begin_vertex>","#include <begin_vertex>\ntransformed.y += sin(position.x * 0.72 + uPondTime * 0.72) * cos(position.z * 0.63 - uPondTime * 0.58) * uPondWave;")
+      .replace("#include <worldpos_vertex>","#include <worldpos_vertex>\nvPondWorldPosition = worldPosition.xyz;");
+    shader.fragmentShader=shader.fragmentShader
+      .replace("#include <common>","#include <common>\nvarying vec3 vPondWorldPosition;\nuniform float uPondTime;\nuniform float uPondFoam;\nuniform float uPondCaustics;\nuniform vec3 uPondRimColor;\nuniform vec3 uPondGlintColor;\nuniform vec3 uPondSunDirection;")
+      .replace("#include <normal_fragment_maps>","#include <normal_fragment_maps>\nfloat pondFacing = max(dot(normal, normalize(vViewPosition)), 0.0);\nfloat pondFresnel = pow(1.0 - pondFacing, 3.0);\nfloat pondEdge = length(vec2(vPondWorldPosition.x / 8.4, (vPondWorldPosition.z + 5.0) / 7.25));\nfloat foamMotion = sin(vPondWorldPosition.x * 4.1 + vPondWorldPosition.z * 3.4 - uPondTime * 2.2) * 0.012;\nfloat pondFoam = (1.0 - smoothstep(0.008, 0.075, abs(pondEdge - 1.0 + foamMotion))) * uPondFoam;\nvec3 sunViewDirection = normalize(mat3(viewMatrix) * uPondSunDirection);\nfloat pondGlint = pow(max(dot(reflect(-sunViewDirection, normal), normalize(vViewPosition)), 0.0), 52.0);\nfloat causticA = sin(vPondWorldPosition.x * 1.7 + uPondTime * 0.48) * sin(vPondWorldPosition.z * 1.9 - uPondTime * 0.39);\nfloat causticB = sin((vPondWorldPosition.x + vPondWorldPosition.z) * 1.25 - uPondTime * 0.27);\nfloat pondCaustic = pow(max(0.0, causticA * causticB), 2.0) * uPondCaustics;\ndiffuseColor.rgb = mix(diffuseColor.rgb, uPondRimColor, pondFresnel * 0.42);\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.87, 0.94, 0.84), pondFoam * 0.55);\ndiffuseColor.rgb += uPondGlintColor * (pondGlint * 0.16 + pondCaustic * 0.08);");
+  };
+  waterMaterial.customProgramCacheKey=()=>"film-n-fish-water-v1";
+  const waterMesh=new THREE.Mesh(waterGeoPlane,waterMaterial);
   // ShapeGeometry coords already map to world XZ — no offset needed
   waterMesh.position.set(0,0.05,0); waterMesh.receiveShadow=false; scene.add(waterMesh);
 
-  // Foam/shore ring (slightly larger, very transparent)
+  // A thin exposed outer rim reads as damp sand; the shader adds moving foam inside it.
   const foamGeo=new THREE.ShapeGeometry(pondShape,36); foamGeo.rotateX(-Math.PI/2);
-  const foamMesh=new THREE.Mesh(foamGeo,new THREE.MeshBasicMaterial({color:0x80b4e8,transparent:true,opacity:0.15,depthWrite:false}));
-  foamMesh.scale.set(1.04,1,1.04); foamMesh.position.y=0.06; scene.add(foamMesh);
+  const foamMesh=new THREE.Mesh(foamGeo,new THREE.MeshBasicMaterial({color:0x514232,transparent:true,opacity:0.22,depthWrite:false}));
+  foamMesh.scale.set(1.045,1,1.045); foamMesh.position.y=0.025; scene.add(foamMesh);
 
   // Gentle mist over night water
   const mistMeshes:THREE.Mesh[]=[];
@@ -746,9 +943,17 @@ function buildScene(container:HTMLDivElement) {
     mist.position.set(Math.cos(a)*2.5,0.18+i*0.14,PCZ+Math.sin(a)*2.5); mist.rotation.y=a;
     scene.add(mist); mistMeshes.push(mist);
   }
+  const godRays=Array.from({length:3},(_,i)=>{
+    const material=new THREE.MeshBasicMaterial({color:0xffd8a0,transparent:true,opacity:0,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,depthWrite:false});
+    const mesh=new THREE.Mesh(new THREE.PlaneGeometry(2.4+i*0.7,18+i*2),material);
+    mesh.position.set(-5+i*4.4,7.5,-10-i*1.5);mesh.rotation.z=-0.13+i*0.1;
+    scene.add(mesh);
+    return {mesh,material};
+  });
 
   // Lily pads (stay on surface)
   const lilyMat=fm(0x265a20);
+  const lilyPads:{group:THREE.Group;phase:number}[]=[];
   const isPointInPondShape=(x:number,z:number,pad=0.16)=>{
     const pt=new THREE.Vector2(x,-z);
     let inside=false;
@@ -764,11 +969,12 @@ function buildScene(container:HTMLDivElement) {
     .filter(([lx,lz])=>isPointInPondShape(lx,lz,0.2))
     .forEach(([lx,lz],i)=>{
       const lily=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.5,0.04,14),lilyMat);
-      lily.position.set(lx,0.09,lz); scene.add(lily);
+      const pad=new THREE.Group();lily.position.y=0.09;pad.add(lily);
       if(i%2===0){
         const fl=new THREE.Mesh(new THREE.ConeGeometry(0.1,0.18,6),fm([0xff99aa,0xffdd44,0xfff0c0][i%3]));
-        fl.position.set(lx,0.22,lz); scene.add(fl);
+        fl.position.set(0,0.22,0);pad.add(fl);
       }
+      pad.position.set(lx,0,lz);scene.add(pad);lilyPads.push({group:pad,phase:i*0.83});
     });
 
   // Ripple rings
@@ -790,11 +996,12 @@ function buildScene(container:HTMLDivElement) {
   }
   [[-1.3,-0.6,0],[1.3,-0.6,0],[-1.3,-0.6,-2.2],[1.3,-0.6,-2.2],[-1.3,-0.6,-4.4],[1.3,-0.6,-4.4]].forEach(([px,py,pz])=>{
     const post=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.09,2.4,6),postMat);
-    post.position.set(px,py,pz); dock.add(post);
+    post.position.set(px,py,pz); post.castShadow=true; dock.add(post);
+    if(onLand(px,2.6+pz,0.1)) addGroundContact(px,2.6+pz,0.18,0.16);
   });
   const dockRamp=new THREE.Mesh(new THREE.BoxGeometry(1.2,0.12,0.7),plankMat);
   dockRamp.position.set(0.0,0.32,-3.55); dockRamp.rotation.z=0.0; dock.add(dockRamp);
-  dock.position.set(0.0,-0.08,2.6);
+  dock.position.set(0.0,getTerrainHeight(0,2.6)-0.37,2.6);
   scene.add(dock);
 
   // ── Character — rotation.y=PI faces toward pond (-Z) ──────
@@ -832,10 +1039,15 @@ function buildScene(container:HTMLDivElement) {
   // Contact shadow blob under character on dock
   const contactShadow=new THREE.Mesh(
     new THREE.CircleGeometry(0.85,16),
-    new THREE.MeshBasicMaterial({color:0x000000,transparent:true,opacity:0.45,depthWrite:false})
+    new THREE.ShaderMaterial({
+      uniforms:{uOpacity:{value:0.34}},
+      vertexShader:"varying vec2 vShadowUv; void main(){ vShadowUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }",
+      fragmentShader:"uniform float uOpacity; varying vec2 vShadowUv; void main(){ float r=length(vShadowUv-vec2(0.5))*2.0; float a=(1.0-smoothstep(0.18,1.0,r))*uOpacity; gl_FragColor=vec4(0.025,0.035,0.024,a); }",
+      transparent:true,depthWrite:false,toneMapped:false,
+    })
   );
   contactShadow.rotation.x=-Math.PI/2;
-  contactShadow.position.set(CHAR_POS.x,0.18,CHAR_POS.z+0.1);
+  contactShadow.position.set(CHAR_POS.x,getTerrainHeight(CHAR_POS.x,CHAR_POS.z)+0.025,CHAR_POS.z);
   contactShadow.scale.set(1,1,0.55);
   scene.add(contactShadow);
 
@@ -859,7 +1071,9 @@ function buildScene(container:HTMLDivElement) {
   const campLight=new THREE.PointLight(0xff5c14,6,13);
   campLight.position.y=0.95; campfire.add(campLight);
   // Campfire — visible NW bank clearing, not buried in grove
-  campfire.position.set(-4.8,0.06,3.2); scene.add(campfire);
+  campfire.position.set(-4.8,getTerrainHeight(-4.8,3.2),3.2);
+  campfire.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  scene.add(campfire);addGroundContact(-4.8,3.2,0.72,0.62);
   campLight.intensity=6; campLight.distance=16;
   // Make fire visually larger
   fireOuter.scale.set(1.5,1.4,1.5); fireInner.scale.set(1.2,1.3,1.2);
@@ -881,10 +1095,17 @@ function buildScene(container:HTMLDivElement) {
   // Tent door opening (darker panel)
   const tentDoor=new THREE.Mesh(new THREE.PlaneGeometry(0.6,0.9),fm(0x2a1808));
   tentDoor.position.set(0,0.45,0.81); tentG.add(tentDoor);
+  const tentGlow=new THREE.Mesh(new THREE.PlaneGeometry(0.36,0.12),new THREE.MeshBasicMaterial({color:0xffbf64,transparent:true,opacity:0,depthWrite:false}));
+  tentGlow.position.set(0,0.5,0.82);tentG.add(tentGlow);
+  const tentLight=new THREE.PointLight(0xffb75f,0,8);
+  tentLight.position.set(0,0.8,0.1);tentG.add(tentLight);
   const tFloor=new THREE.Mesh(new THREE.BoxGeometry(2.6,0.05,1.6),fm(0x3a2818));
   tFloor.position.y=-0.02; tentG.add(tFloor);
   // Sleep ZZZ indicator (visual cue for interactivity)
-  tentG.position.set(-7.2,0.06,3.0); tentG.rotation.y=0.5; scene.add(tentG);
+  tentG.position.set(-7.2,getTerrainHeight(-7.2,3.0),3.0); tentG.rotation.y=0.5;
+  tentG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  scene.add(tentG);addGroundContact(-7.2,3.0,1.4,1.0);
+  worldColliders.push({x:-7.2,z:3.0,radius:1.25});
 
   // Tackle box near dock on land
   const tbG=new THREE.Group();
@@ -892,7 +1113,9 @@ function buildScene(container:HTMLDivElement) {
   tbBody.position.y=0.14; tbG.add(tbBody);
   const tbl=new THREE.Mesh(new THREE.BoxGeometry(0.65,0.06,0.38),fm(0x587848));
   tbl.position.y=0.31; tbG.add(tbl);
-  tbG.position.set(-2.2,0.06,3.0); scene.add(tbG);
+  tbG.position.set(-2.2,getTerrainHeight(-2.2,3.0),3.0); scene.add(tbG);
+  tbG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  addGroundContact(-2.2,3.0,0.42,0.3);
 
   // Lantern (dock entrance, on land)
   const lanternG=new THREE.Group();
@@ -912,7 +1135,9 @@ function buildScene(container:HTMLDivElement) {
   lanternFlame.position.set(0,0.23,0.08); lanternFlame.rotation.x=Math.PI/2; lanternG.add(lanternFlame);
   const lanternLight=new THREE.PointLight(0xff8820,3.5,7);
   lanternLight.position.set(0,0.24,0); lanternG.add(lanternLight);
-  lanternG.position.set(1.6,0,0.7); scene.add(lanternG);
+  lanternG.position.set(1.6,getTerrainHeight(1.6,0.7),0.7); scene.add(lanternG);
+  lanternG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  addGroundContact(1.6,0.7,0.24,0.2);
 
   // Cooler
   const coolerG=new THREE.Group();
@@ -920,7 +1145,9 @@ function buildScene(container:HTMLDivElement) {
   cBody.position.y=0.25; coolerG.add(cBody);
   const cLid=new THREE.Mesh(new THREE.BoxGeometry(0.77,0.09,0.52),fm(0x3a6858));
   cLid.position.y=0.54; coolerG.add(cLid);
-  coolerG.position.set(-2.8,0.06,3.8); scene.add(coolerG);
+  coolerG.position.set(-2.8,getTerrainHeight(-2.8,3.8),3.8); scene.add(coolerG);
+  coolerG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  addGroundContact(-2.8,3.8,0.48,0.36);
 
   // Signpost (NE bank)
   const signG=new THREE.Group();
@@ -950,7 +1177,9 @@ function buildScene(container:HTMLDivElement) {
     new THREE.MeshBasicMaterial({map:signTexture, transparent:true, depthWrite:false})
   );
   signText.position.set(0.22,1.66,0.031); signText.rotation.y=0.2; signText.renderOrder=10; signG.add(signText);
-  signG.position.set(3.2,0.06,3.4); scene.add(signG);
+  signG.position.set(3.2,getTerrainHeight(3.2,3.4),3.4); scene.add(signG);
+  signG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+  addGroundContact(3.2,3.4,0.2);
 
   // ── Environmental details ─────────────────────────────────
 
@@ -962,10 +1191,13 @@ function buildScene(container:HTMLDivElement) {
     body.rotation.z=Math.PI/2; g.add(body);
     const moss=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.17,len,7),fm(0x204010));
     moss.rotation.z=Math.PI/2; moss.position.y=0.1; g.add(moss);
-    g.position.set(lx,0.14,lz); g.rotation.y=ry; scene.add(g);
+    g.position.set(lx,getTerrainHeight(lx,lz)+0.17,lz); g.rotation.y=ry;
+    g.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
+    scene.add(g);addGroundContact(lx,lz,len*0.48,0.28);
   };
   makeLog(5.5,2.5,0.6,2.4); makeLog(-2.5,5.8,2.1,3.0); makeLog(4.0,5.2,1.4,1.8);
   makeLog(-5.5,2.8,0.3,2.0); makeLog(3.5,7.2,2.8,2.6);
+  worldColliders.push({x:-5.5,z:2.8,radius:1.0},{x:3.5,z:7.2,radius:1.3},{x:-4.8,z:3.2,radius:0.9});
 
   // Mushrooms (cap + stalk clusters)
   const makeMushroom=(mx:number,mz:number,scale=1)=>{
@@ -981,7 +1213,8 @@ function buildScene(container:HTMLDivElement) {
       const spot=new THREE.Mesh(new THREE.CircleGeometry(0.03*sc2,5),fm(0xf8f0e8));
       spot.rotation.x=-Math.PI/2; spot.position.set(ox+0.04*sc2,0.26*sc2,oz+0.05*sc2); g.add(spot);
     });
-    g.position.set(mx,0,mz); scene.add(g);
+    g.position.set(mx,getTerrainHeight(mx,mz),mz); scene.add(g);
+    addGroundContact(mx,mz,0.4*scale,0.34*scale);
   };
   makeMushroom(4.5,4.0); makeMushroom(-2.0,6.2); makeMushroom(2.5,3.2);
   makeMushroom(-4.2,4.5,0.7); makeMushroom(6.2,3.8,1.3); makeMushroom(-1.5,8.5,0.8);
@@ -997,7 +1230,8 @@ function buildScene(container:HTMLDivElement) {
       blade.rotation.set(0, fi/6*Math.PI*2, 0);
       g.add(blade);
     }
-    g.position.set(fx,0,fz); scene.add(g);
+    g.position.set(fx,getTerrainHeight(fx,fz),fz); scene.add(g);
+    addGroundContact(fx,fz,0.42*scale);
   };
   [[-1.5,1.5],[2.2,0.8],[4.5,-0.5],[-4.0,-0.5],[5.5,2.0],[-3.5,2.5],[1.0,7.5],[-5.0,5.0],[6.5,5.0],[-2.5,3.5]].forEach(([x,z])=>makeFern(x,z));
   [[-6.3,0.8],[-5.4,-2.2],[6.1,-1.6],[3.8,1.2],[-2.7,2.1],[1.8,6.2],[-4.9,7.1],[5.6,4.9],[4.1,7.6],[-6.8,5.3]].forEach(([x,z])=>makeFern(x,z,0.7));
@@ -1010,21 +1244,83 @@ function buildScene(container:HTMLDivElement) {
       const s=new THREE.Mesh(new THREE.SphereGeometry(0.12+Math.random()*0.08,6,4),fm(0x2d5d20));
       s.position.set((Math.random()-0.5)*0.3,0.08+Math.random()*0.1,(Math.random()-0.5)*0.3); bush.add(s);
     }
-    bush.position.set(bx,0,bz); scene.add(bush);
+    bush.position.set(bx,getTerrainHeight(bx,bz),bz); scene.add(bush);
+    addGroundContact(bx,bz,0.34);
   }
   for(let i=0;i<16;i++){
     const rx=(Math.random()-0.5)*12; const rz=-1-Math.random()*10; if(!onLand(rx,rz,1.2)) continue;
-    const reed=new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.022,0.45+Math.random()*0.35,4),fm(0x315a1d));
-    reed.position.set(rx,0.22+Math.random()*0.05,rz); reed.rotation.y=Math.random()*Math.PI; scene.add(reed);
+    const reedHeight=0.45+Math.random()*0.35;
+    const reed=new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.022,reedHeight,4),fm(0x315a1d));
+    reed.position.set(rx,getTerrainHeight(rx,rz)+reedHeight*0.49,rz); reed.rotation.y=Math.random()*Math.PI; reed.castShadow=true; scene.add(reed);
+    addGroundContact(rx,rz,0.12);
   }
+
+  // One batched, wind-swaying tuft draw adds meadow density without per-tuft meshes.
+  const grassPositions:number[]=[];
+  const grassColors:number[]=[];
+  for(let blade=0;blade<4;blade++){
+    const angle=blade*Math.PI*0.5;
+    const sideX=Math.cos(angle)*0.055,sideZ=Math.sin(angle)*0.055;
+    const tipX=Math.cos(angle+0.75)*0.075,tipZ=Math.sin(angle+0.75)*0.075;
+    const height=0.25+(blade%2)*0.08;
+    grassPositions.push(-sideX,0,-sideZ,tipX,height,tipZ,sideX,0,sideZ);
+    const shade=0.78+blade*0.055;
+    for(let vertex=0;vertex<3;vertex++) grassColors.push(0.48*shade,0.78*shade,0.37*shade);
+  }
+  const grassGeo=new THREE.BufferGeometry();
+  grassGeo.setAttribute("position",new THREE.Float32BufferAttribute(grassPositions,3));
+  grassGeo.setAttribute("color",new THREE.Float32BufferAttribute(grassColors,3));
+  grassGeo.computeVertexNormals();
+  const grassMaterial=new THREE.MeshLambertMaterial({vertexColors:true,flatShading:true,side:THREE.DoubleSide});
+  const grassWindTime={value:0};
+  grassMaterial.onBeforeCompile=shader=>{
+    shader.uniforms.uGrassWindTime=grassWindTime;
+    shader.vertexShader=shader.vertexShader
+      .replace("#include <common>","#include <common>\nuniform float uGrassWindTime;")
+      .replace("#include <begin_vertex>","#include <begin_vertex>\ntransformed.x += sin(uGrassWindTime + instanceMatrix[3].x * 0.24 + instanceMatrix[3].z * 0.17 + position.y * 5.0) * position.y * 0.08;");
+  };
+  grassMaterial.customProgramCacheKey=()=>"film-n-fish-grass-wind-v1";
+  const grassMesh=new THREE.InstancedMesh(grassGeo,grassMaterial,180);
+  const grassPlacement=new THREE.Object3D();
+  const grassTint=new THREE.Color();
+  let grassSeed=0x534e;
+  const grassRandom=()=>{
+    grassSeed=(Math.imul(grassSeed,1664525)+1013904223)>>>0;
+    return grassSeed/4294967296;
+  };
+  let grassCount=0,grassAttempts=0;
+  while(grassCount<180&&grassAttempts<1800){
+    grassAttempts++;
+    const x=-15+grassRandom()*30,z=-1+grassRandom()*17;
+    if(!onLand(x,z,1.05)) continue;
+    grassPlacement.position.set(x,getTerrainHeight(x,z),z);
+    grassPlacement.rotation.y=grassRandom()*Math.PI*2;
+    const scale=0.65+grassRandom()*0.65;
+    grassPlacement.scale.setScalar(scale);
+    grassPlacement.updateMatrix();
+    grassMesh.setMatrixAt(grassCount,grassPlacement.matrix);
+    grassTint.setHSL(0.24+grassRandom()*0.055,0.28+grassRandom()*0.18,0.78+grassRandom()*0.15);
+    grassMesh.setColorAt(grassCount,grassTint);
+    grassCount++;
+  }
+  grassMesh.count=grassCount;
+  grassMesh.userData.maxCount=grassCount;
+  grassMesh.instanceMatrix.needsUpdate=true;
+  if(grassMesh.instanceColor) grassMesh.instanceColor.needsUpdate=true;
+  grassMesh.castShadow=false;grassMesh.receiveShadow=false;scene.add(grassMesh);
 
   // Small boulders / rocks clusters near logs
   [[5.8,3.0],[-3.0,6.5],[2.8,7.8],[-6.8,3.5],[4.8,6.8],[-5.5,1.2],[3.2,5.7],[-2.4,8.0],[6.2,2.3],[-4.1,6.4]].forEach(([rx,rz])=>{
     if(!onLand(rx,rz,1)) return;
     for(let ri=0;ri<3;ri++){
-      const r=new THREE.Mesh(new THREE.DodecahedronGeometry(0.12+Math.random()*0.22,0),fm(0x5a5248));
-      r.position.set(rx+(Math.random()-0.5)*0.5,0.1,rz+(Math.random()-0.5)*0.5);
-      r.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0); scene.add(r);
+      const radius=0.12+Math.random()*0.22;
+      const x=rx+(Math.random()-0.5)*0.5;
+      const z=rz+(Math.random()-0.5)*0.5;
+      const r=new THREE.Mesh(new THREE.DodecahedronGeometry(radius,0),fm(0x5a5248));
+      r.position.set(x,getTerrainHeight(x,z)+radius*0.82,z);
+      r.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,0);r.castShadow=true;scene.add(r);
+      addGroundContact(x,z,radius*1.15);
+      worldColliders.push({x,z,radius:radius+0.1});
     }
   });
 
@@ -1043,6 +1339,7 @@ function buildScene(container:HTMLDivElement) {
 
   // ── Trajectory arc ────────────────────────────────────────
   const arcGeo=new THREE.BufferGeometry().setFromPoints(Array(24).fill(null).map(()=>new THREE.Vector3()));
+  arcGeo.setAttribute("lineDistance",new THREE.BufferAttribute(new Float32Array(24),1));
   const arcLine=new THREE.Line(arcGeo,new THREE.LineDashedMaterial({color:0xffe870,dashSize:0.22,gapSize:0.16,opacity:0.65,transparent:true}));
   arcLine.visible=false; scene.add(arcLine);
   const aimDot=new THREE.Mesh(new THREE.CircleGeometry(0.22,12),new THREE.MeshBasicMaterial({color:0xffe060,transparent:true,opacity:0.55,depthWrite:false}));
@@ -1072,13 +1369,69 @@ function buildScene(container:HTMLDivElement) {
   easterEggTarget.name="coin-easter-egg";
   scene.add(easterEggTarget);
 
+  const aoPoints=[...worldColliders,{x:0,z:2.6,radius:2.7}];
+  for(let i=0;i<tp.count;i++){
+    const x=tp.getX(i),z=tp.getZ(i);
+    let shade=0;
+    for(const point of aoPoints){
+      const radius=point.radius+1.25;
+      const falloff=Math.max(0,1-Math.hypot(x-point.x,z-point.z)/radius);
+      shade=Math.max(shade,falloff*0.2);
+    }
+    if(shade>0){
+      colors[i*3]*=1-shade;
+      colors[i*3+1]*=1-shade;
+      colors[i*3+2]*=1-shade;
+    }
+  }
+  (terrGeo.attributes.color as THREE.BufferAttribute).needsUpdate=true;
+
+  const contactShadowMaterial=new THREE.ShaderMaterial({
+    uniforms:{uOpacity:{value:0.22}},
+    vertexShader:`#include <common>
+      varying vec2 vShadowUv;
+      void main(){
+        vShadowUv=uv;
+        vec4 localPosition=vec4(position,1.0);
+        #ifdef USE_INSTANCING
+          localPosition=instanceMatrix*localPosition;
+        #endif
+        gl_Position=projectionMatrix*modelViewMatrix*localPosition;
+      }`,
+    fragmentShader:`uniform float uOpacity;
+      varying vec2 vShadowUv;
+      void main(){
+        float radius=length(vShadowUv-vec2(0.5))*2.0;
+        float alpha=(1.0-smoothstep(0.18,1.0,radius))*uOpacity;
+        gl_FragColor=vec4(0.025,0.03,0.022,alpha);
+      }`,
+    transparent:true,
+    depthWrite:false,
+    toneMapped:false,
+    side:THREE.DoubleSide,
+  });
+  const contactShadows=new THREE.InstancedMesh(new THREE.CircleGeometry(1,16),contactShadowMaterial,contactShadowSpots.length);
+  const shadowPlacement=new THREE.Object3D();
+  contactShadowSpots.forEach((spot,index)=>{
+    shadowPlacement.position.set(spot.x,getTerrainHeight(spot.x,spot.z)+0.025,spot.z);
+    shadowPlacement.rotation.set(-Math.PI/2,0,0);
+    shadowPlacement.scale.set(spot.radiusX,spot.radiusZ,1);
+    shadowPlacement.updateMatrix();
+    contactShadows.setMatrixAt(index,shadowPlacement.matrix);
+  });
+  contactShadows.instanceMatrix.needsUpdate=true;
+  contactShadows.frustumCulled=false;
+  contactShadows.renderOrder=1;
+  scene.add(contactShadows);
+
   return {
     renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,
-    rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,
-    waterMesh,waterGeoPlane,waterBaseY,
-    ambientLight,sun,hemiLight,
+    rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,godRays,lilyPads,starMat,grassMesh,grassMaxCount:grassCount,grassWindTime,treeWindTime,
+    skyUniforms,sunDisc,sunGlow,moonDisc,moonGlow,skyClouds,cloudMaterials,contactShadows,
+    waterMesh,waterGeoPlane,waterBaseY,waterUniforms,foamMesh,
+    ambientLight,sun,hemiLight,canopyMaterials,
     charGroup:char,charShadow:contactShadow,tentG,
-    campfire,fireOuter,fireInner,campLight,lanternLight,fishShadows,castPlane,raycaster,easterEggTarget,
+    campfire,fireOuter,fireInner,campLight,lanternLight,tentLight,tentGlow,fishShadows,castPlane,raycaster,easterEggTarget,worldColliders,
     splashSlash,
   };
 }
@@ -1158,15 +1511,43 @@ function PolaroidCard({photoUrl,creature,sizeCm,rotation,onDone}:{photoUrl:strin
 // It tracks the fishing phase, the bobber position, the current creature, UI
 // feedback, particle effects, and the temporary text messages that appear in the world.
 
+function applyRendererSettings(sc:SceneObjects,settings:GameSettings):void {
+  const width=Math.max(1,window.innerWidth);
+  const height=Math.max(1,window.innerHeight);
+  const resolution=/^(\d+)x(\d+)$/.exec(settings.resolution);
+  const resolutionScale=resolution
+    ? Math.min(1,Number(resolution[1])/width,Number(resolution[2])/height)
+    : 1;
+  const qualityScale={Low:0.65,Medium:0.82,High:1,Ultra:1.25}[settings.qualityPreset];
+  sc.renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2)*qualityScale);
+  sc.renderer.setSize(width*resolutionScale,height*resolutionScale,false);
+  sc.camera.aspect=width/height;
+  sc.camera.fov=settings.fov;
+  sc.camera.updateProjectionMatrix();
+  sc.renderer.shadowMap.enabled=settings.shadows;
+  const shadowSize={Low:512,Medium:768,High:1024,Ultra:1280}[settings.qualityPreset];
+  if(sc.sun.shadow.mapSize.x!==shadowSize||sc.sun.shadow.mapSize.y!==shadowSize){
+    sc.sun.shadow.mapSize.set(shadowSize,shadowSize);
+    sc.sun.shadow.map?.dispose();
+    sc.sun.shadow.map=null;
+  }
+}
+
 function initGS():GS {
   return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:5,biteWindow:0,reelMeter:0.5,reelTarget:0.5,reelTargetSize:0.22,reelHoldTime:0,reelStallTime:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],slash:null,mouseDown:false};
 }
 
-const STICKER_PALETTE=["🌿","⭐","🍂","🌸","💫","🐚","🌊","✨","🍀","🎋"];
-const SAVE_KEY="shutter-pond-save-v1";
-interface JournalPhoto{creature:Creature;sizeCm:number;photoUrl:string;id:number;slot:number|null;stickers:Array<{emoji:string;x:number;y:number;angle:number}>}
-interface SavedGame{photos:JournalPhoto[]; fishCoins:number; ownedItems:string[]; settings:{master:number;sfx:number;ambience:number;firstPerson:boolean;invertLook:boolean};}
+function pushParticle(gs:GS,particle:P3):void {
+  if(gs.particles.length<320) gs.particles.push(particle);
+}
 
+function countParticles(gs:GS,type:string):number {
+  let count=0;
+  for(const particle of gs.particles) if(particle.type===type) count++;
+  return count;
+}
+
+const STICKER_PALETTE=["🌿","⭐","🍂","🌸","💫","🐚","🌊","✨","🍀","🎋"];
 // ══════════════════════════════════════════════════════════════
 // MAIN APP
 // ══════════════════════════════════════════════════════════════
@@ -1177,39 +1558,38 @@ interface SavedGame{photos:JournalPhoto[]; fishCoins:number; ownedItems:string[]
 export default function App() {
   const containerRef=useRef<HTMLDivElement>(null);
   const rootRef=useRef<HTMLDivElement>(null);
+  const journalRef=useRef<HTMLDivElement>(null);
   const threeRef=useRef<SceneObjects|null>(null);
   const gsRef=useRef<GS>(initGS());
   const audioRef=useRef<ReturnType<typeof mkAudio>|null>(null);
   const animRef=useRef(0);
   const lastTRef=useRef(0);
   const audioInited=useRef(false);
-  const skyRef=useRef<HTMLDivElement>(null);
-  const starsRef=useRef<HTMLDivElement>(null);
-  const shootingStarsContainerRef=useRef<HTMLDivElement>(null);
-  const shootingStarsRef=useRef<ShootingStar[]>([]);
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    (window as any).__filmNFinDebug = {
-      get gs() { return gsRef.current; },
-      get moveKeys() { return moveKeysRef.current; },
-      get moveVel() { return moveVelRef.current; },
-      get phase() { return gsRef.current.phase; },
-      get firstPerson() { return firstPersonMode; },
-      get pointerLock() { return fpPointerLockedRef.current; },
-      charPos: () => ({ x: CHAR_POS.x, y: CHAR_POS.y, z: CHAR_POS.z }),
-      charLerp: () => ({ x: charLerpRef.current.x, y: charLerpRef.current.y, z: charLerpRef.current.z }),
-      charTarget: () => ({ x: charTargetRef.current.x, y: charTargetRef.current.y, z: charTargetRef.current.z }),
-    };
-  }, []);
+  const gamePausedRef=useRef(true);
   const compassDialRef=useRef<HTMLDivElement>(null);
   const compassHeadingRef=useRef(0);
-  const skyYawRef=useRef(0);
-  // Start near dusk so we begin at night: 0=midnight, 0.5=noon, 0.75=sunset
-  const dayTimeRef=useRef(0.88);
+  const dayTimeRef=useRef(0.38);
+  const dayFxRef=useRef({pollen:0,fireflies:0});
+  const ripplePulseRef=useRef(-1000);
+  const floatTextLayerRef=useRef<HTMLDivElement>(null);
+  const flashRef=useRef<HTMLDivElement>(null);
+  const chargeFillRef=useRef<HTMLDivElement>(null);
+  const reelMeterFillRef=useRef<HTMLDivElement>(null);
+  const reelTargetRef=useRef<HTMLDivElement>(null);
+  const reelHoldFillRef=useRef<HTMLDivElement>(null);
+  const biteBubbleRef=useRef<HTMLDivElement>(null);
+  const biteProgressRef=useRef<HTMLDivElement>(null);
+  const biteCountdownRef=useRef<HTMLSpanElement>(null);
+  const touchJoystickRef=useRef<HTMLDivElement>(null);
+  const touchPointerIdRef=useRef<number|null>(null);
+  const touchOriginRef=useRef({x:0,y:0});
+  const returnToTitleAfterSettingsRef=useRef(false);
+  const skipFirstInvalidAutosaveRef=useRef(false);
   // Character smooth movement target (lerp in render3D)
   const charLerpRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
   const charTargetRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
-  const charFacingYawRef=useRef(0);
+  const charFacingYawRef=useRef(Math.atan2(-CHAR_POS.x,-5-CHAR_POS.z));
+  const cameraFollowTargetRef=useRef(new THREE.Vector3());
   const fpLookYawRef=useRef(0);
   const fpLookPitchRef=useRef(0);
   const fpLookActiveRef=useRef(false);
@@ -1219,6 +1599,17 @@ export default function App() {
   const moveKeysRef=useRef({forward:false,back:false,left:false,right:false});
   const sprintRef=useRef(false);
   const moveVelRef=useRef(new THREE.Vector3(0,0,0));
+  const moveDirRef=useRef(new THREE.Vector3());
+  const orbitDirRef=useRef(new THREE.Vector3());
+  const cameraDirRef=useRef(new THREE.Vector3());
+  const rightDirRef=useRef(new THREE.Vector3());
+  const worldUpRef=useRef(new THREE.Vector3(0,1,0));
+  const renderWalkDirRef=useRef(new THREE.Vector3());
+  const projectVectorRef=useRef(new THREE.Vector3());
+  const projectPointRef=useRef({x:0,y:0});
+  const bobberScreenWorldRef=useRef(new THREE.Vector3());
+  const eyeWorldRef=useRef(new THREE.Vector3());
+  const firstPersonOffsetRef=useRef(new THREE.Vector3(0,0,-0.08));
 
   const clearMovementInputs=useCallback(()=>{
     moveKeysRef.current={forward:false,back:false,left:false,right:false};
@@ -1226,24 +1617,26 @@ export default function App() {
   const bobberPos=useRef(new THREE.Vector3(0,0,-5));
   const castTarget=useRef(new THREE.Vector3(0,0,-5));
   const scaledCastTarget=useRef(new THREE.Vector3(0,0,-5));
+  const castOriginRef=useRef(new THREE.Vector3());
+  const scaledTargetOriginRef=useRef(new THREE.Vector3());
+  const scaledTargetDirectionRef=useRef(new THREE.Vector3());
+  const scaledTargetResultRef=useRef(new THREE.Vector3());
 
   const [uiPhase,setUiPhase]=useState<Phase>("idle");
   const [journalOpen,setJournalOpen]=useState(false);
   const [photos,setPhotos]=useState<JournalPhoto[]>([]);
-  const [flashUI,setFlashUI]=useState(0);
-  const [chargeUI,setChargeUI]=useState(0);
-  const [reelUI,setReelUI]=useState({meter:0.5,target:0.5,targetSize:0.22,holdPct:0,visMeter:0.5,visTarget:0.5});
   const reelMeterVisRef=useRef(0.5);
   const reelTargetVisRef=useRef(0.5);
   const [viewCreature,setViewCreature]=useState<Creature|null>(null);
   const [viewSize,setViewSize]=useState(0);
   const [photoData,setPhotoData]=useState<{url:string;creature:Creature;sizeCm:number;rotation:number}|null>(null);
-  const [floatTextsUI,setFloatTextsUI]=useState<FT[]>([]);
-  const [biteScreenPos,setBiteScreenPos]=useState<{x:number,y:number}|null>(null);
+  const [saveNotice,setSaveNotice]=useState("");
   const [activePage,setActivePage]=useState(0);
   const [stickerMode,setStickerMode]=useState<string|null>(null);
   const [selectedPhoto,setSelectedPhoto]=useState<number|null>(null);
   const [showSleepMenu,setShowSleepMenu]=useState(false);
+  const [sleepFade,setSleepFade]=useState(false);
+  const sleepFadeTimerRef=useRef<number|undefined>(undefined);
   const [showStore,setShowStore]=useState(false);
   const [showSettings,setShowSettings]=useState(false);
   const [hudVisible,setHudVisible]=useState(true);
@@ -1252,65 +1645,107 @@ export default function App() {
   const [showResetConfirm,setShowResetConfirm]=useState(false);
   const [fishCoins,setFishCoins]=useState(0);
   const [ownedItems,setOwnedItems]=useState<Set<string>>(new Set());
-  const [settings,setSettings]=useState({
-    master:0.72,
-    music:0.6,
-    sfx:0.78,
-    ambience:0.34,
-    waterSounds:true,
-    firstPerson:false,
-    invertLook:false,
-    resolution:"1920x1080",
-    qualityPreset:"High" as "Low"|"Medium"|"High"|"Ultra",
-    vSync:true,
-    shadows:true,
-    antiAliasing:true,
-    viewDistance:0.7,
-    fov:70,
-    compassScale:0.8,
-    cameraSensitivity:0.5,
-    fishingAssist:true,
-    bobberIndicator:true,
-    defaultCastStrength:0.65,
-    autoSave:true,
-    tutorialHints:true,
-    vibration:true,
-    holdToReel:true,
-  });
+  const [settings,setSettings]=useState<GameSettings>({...DEFAULT_SETTINGS});
   const [firstPersonMode,setFirstPersonMode]=useState(false);
   const [hasLoadedSave,setHasLoadedSave]=useState(false);
+  gamePausedRef.current=showTitleScreen||showSettings||showStore||showSleepMenu||journalOpen||showResetConfirm;
+  const settingsRef=useRef(settings);
+  settingsRef.current=settings;
+  const saveSnapshotRef=useRef<SavedGame>({photos,fishCoins,ownedItems:Array.from(ownedItems),settings});
+  saveSnapshotRef.current={photos,fishCoins,ownedItems:Array.from(ownedItems),settings};
+
+  const sleepToTime=useCallback((target:number)=>{
+    setShowSleepMenu(false);
+    setSleepFade(true);
+    if(sleepFadeTimerRef.current!==undefined) window.clearTimeout(sleepFadeTimerRef.current);
+    sleepFadeTimerRef.current=window.setTimeout(()=>{
+      const elapsed=(gsRef.current.time/1200)%1;
+      dayTimeRef.current=((target-elapsed)%1+1)%1;
+      sleepFadeTimerRef.current=window.setTimeout(()=>setSleepFade(false),140);
+    },280);
+  },[]);
+  useEffect(()=>()=>{if(sleepFadeTimerRef.current!==undefined)window.clearTimeout(sleepFadeTimerRef.current);},[]);
 
   const initAudio=useCallback(()=>{
     if(audioInited.current) return;
     audioInited.current=true;
     audioRef.current=mkAudio();
     audioRef.current.startAmbient();
-    audioRef.current.setVolumes({master:settings.master,sfx:settings.sfx,ambience:settings.ambience});
-  },[settings]);
+    const current=settingsRef.current;
+    audioRef.current.setVolumes({master:current.master,music:current.music,sfx:current.sfx,ambience:current.ambience,muted:current.muted});
+    audioRef.current.setWaterSounds(current.waterSounds);
+  },[]);
 
   const saveGame=useCallback(()=>{
     if(typeof window==="undefined") return;
-    const payload:SavedGame={
-      photos,
-      fishCoins,
-      ownedItems:Array.from(ownedItems),
-      settings,
-    };
-    window.localStorage.setItem(SAVE_KEY,JSON.stringify(payload));
-  },[photos,fishCoins,ownedItems,settings]);
+    let result;
+    try {
+      result=writeSavedGame(window.localStorage,saveSnapshotRef.current);
+    } catch(error) {
+      setSaveNotice(`Save failed: ${error instanceof Error?error.message:"browser storage is unavailable."}`);
+      return;
+    }
+    if(!result.ok){
+      setSaveNotice(`Save failed: ${result.error ?? "browser storage is unavailable."}`);
+    } else if(result.degraded){
+      setSaveNotice(`Storage is full; only the newest ${result.photosKept} journal photos were saved.`);
+    } else {
+      setSaveNotice("Progress saved.");
+    }
+  },[]);
 
-  const project3D=useCallback((pos:THREE.Vector3)=>{
-    if(!threeRef.current) return {x:0,y:0};
+  const closeSettings=useCallback(()=>{
+    setShowSettings(false);
+    if(returnToTitleAfterSettingsRef.current){
+      returnToTitleAfterSettingsRef.current=false;
+      setShowTitleScreen(true);
+    }
+  },[]);
+
+  const returnToTitle=useCallback(()=>{
+    const gs=gsRef.current;
+    gs.phase="idle";
+    gs.mouseDown=false;
+    gs.bobberLanded=false;
+    gs.biteTimer=0;
+    gs.reelMeter=0.5;
+    gs.reelTarget=0.5;
+    gs.reelHoldTime=0;
+    gs.reelStallTime=0;
+    gs.flashAlpha=0;
+    gs.floatTexts.forEach(text=>text.element?.remove());
+    gs.floatTexts=[];
+    clearMovementInputs();
+    moveVelRef.current.set(0,0,0);
+    moveTargetActiveRef.current=false;
+    setUiPhase("idle");
+    setViewCreature(null);
+    setViewSize(0);
+    setPhotoData(null);
+    setShowSettings(false);
+    returnToTitleAfterSettingsRef.current=false;
+    setShowStore(false);
+    setShowSleepMenu(false);
+    setJournalOpen(false);
+    setShowResetConfirm(false);
+    setShowTitleScreen(true);
+  },[clearMovementInputs]);
+
+  const project3D=useCallback((pos:THREE.Vector3,target={x:0,y:0})=>{
+    if(!threeRef.current) return target;
     const {camera,renderer}=threeRef.current;
-    const p=pos.clone().project(camera);
-    return {x:(p.x+1)/2*renderer.domElement.clientWidth,y:(-p.y+1)/2*renderer.domElement.clientHeight};
+    const p=projectVectorRef.current.copy(pos).project(camera);
+    target.x=(p.x+1)/2*renderer.domElement.clientWidth;
+    target.y=(-p.y+1)/2*renderer.domElement.clientHeight;
+    return target;
   },[]);
 
   const spawnSplash3D=useCallback((x:number,z:number,n=14)=>{
     const gs=gsRef.current;
+    ripplePulseRef.current=gs.time;
     for(let i=0;i<n;i++){
       const a=(Math.random()-0.5)*Math.PI*2,sp=1.5+Math.random()*4;
-      gs.particles.push({x,y:0,z,vx:Math.cos(a)*sp,vy:2.5+Math.random()*4.5,vz:Math.sin(a)*sp,life:0.5+Math.random()*0.65,maxLife:1.15,r:0.35+Math.random()*0.3,g:0.78+Math.random()*0.22,b:0.9,sz:0.08+Math.random()*0.14,type:"splash"});
+      pushParticle(gs,{x,y:0,z,vx:Math.cos(a)*sp,vy:2.5+Math.random()*4.5,vz:Math.sin(a)*sp,life:0.5+Math.random()*0.65,maxLife:1.15,r:0.35+Math.random()*0.3,g:0.78+Math.random()*0.22,b:0.9,sz:0.08+Math.random()*0.14,type:"splash"});
     }
   },[]);
 
@@ -1336,7 +1771,7 @@ export default function App() {
       const vx = dvx/len*speed + (Math.random()-0.5)*0.02;
       const vz = dvz/len*speed + (Math.random()-0.5)*0.02;
       const life = willBite ? 1.4 + Math.random()*0.55 : 0.9 + Math.random()*0.45;
-      gs.particles.push({
+      pushParticle(gs,{
         x:px,
         y:0.02 + Math.random()*0.04,
         z:pz,
@@ -1358,7 +1793,13 @@ export default function App() {
   const addFloatText=useCallback((wx:number,wy:number,wz:number,text:string,color:string)=>{
     const gs=gsRef.current;
     const {x,y}=project3D(new THREE.Vector3(wx,wy,wz));
-    gs.floatTexts.push({wx,wy,wz,vy:-1.3,text,color,life:2.8,maxLife:2.8,scale:0,sx:x,sy:y});
+    const element=document.createElement("div");
+    element.className="sp-float-text";
+    element.textContent=text;
+    element.style.color=color;
+    floatTextLayerRef.current?.appendChild(element);
+    if(gs.floatTexts.length>=32) gs.floatTexts.shift()?.element?.remove();
+    gs.floatTexts.push({wx,wy,wz,vy:-1.3,text,color,life:2.8,maxLife:2.8,scale:0,sx:x,sy:y,element});
   },[project3D]);
 
   const capturePhoto=useCallback((creature:Creature,sizeCm:number)=>{
@@ -1384,8 +1825,8 @@ export default function App() {
   // charge amount while still staying inside the pond bounds.
   const getScaledTarget=useCallback(()=>{
     const gs=gsRef.current;
-    const origin=new THREE.Vector3(CHAR_POS.x,0,CHAR_POS.z);
-    const dir=castTarget.current.clone().sub(origin);
+    const origin=scaledTargetOriginRef.current.set(CHAR_POS.x,0,CHAR_POS.z);
+    const dir=scaledTargetDirectionRef.current.subVectors(castTarget.current,origin);
     dir.y=0;
     const rawLen=dir.length();
     // Guard: if player clicks on character, cast straight toward pond centre
@@ -1393,7 +1834,7 @@ export default function App() {
     else { dir.divideScalar(rawLen); }
     const maxDist=Math.max(1.5,rawLen);
     const chargedDist=1.5+(maxDist-1.5)*Math.max(0.08,gs.chargeLevel);
-    const result=origin.add(dir.multiplyScalar(chargedDist));
+    const result=scaledTargetResultRef.current.copy(origin).addScaledVector(dir,chargedDist);
     const clamped=clampToWater(result.x,result.z);
     result.x=clamped.x;
     result.z=clamped.z;
@@ -1428,16 +1869,16 @@ export default function App() {
       const inputSide=(keys.right?1:0)+(keys.left?-1:0);
       const inputLen=Math.hypot(inputForward,inputSide);
 
-      let moveDir=new THREE.Vector3(0,0,0);
+      const moveDir=moveDirRef.current.set(0,0,0);
       if(sc){
         if(firstPersonMode){
-          moveDir.set(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0),fpLookYawRef.current);
+          moveDir.set(0,0,-1).applyAxisAngle(worldUpRef.current,fpLookYawRef.current);
         } else {
-          const orbitDir=new THREE.Vector3().subVectors(sc.controls.target, sc.camera.position).setY(0);
+          const orbitDir=orbitDirRef.current.subVectors(sc.controls.target, sc.camera.position).setY(0);
           if(orbitDir.lengthSq()>0.0001){
             moveDir.copy(orbitDir.normalize());
           } else {
-            const camDir=new THREE.Vector3();
+            const camDir=cameraDirRef.current;
             sc.camera.getWorldDirection(camDir);
             camDir.y=0;
             if(camDir.lengthSq()>0.0001){
@@ -1449,42 +1890,15 @@ export default function App() {
         }
       }
 
-      if (typeof window !== "undefined") {
-        const win = window as any;
-        win.__filmNFinDebug = win.__filmNFinDebug || {};
-        win.__filmNFinDebug.lastUpdate = {
-          canMove,
-          keys: { ...keys },
-          inputForward,
-          inputSide,
-          inputLen,
-          moveDir: { x: moveDir.x, y: moveDir.y, z: moveDir.z },
-          moveVel: { x: moveVelRef.current.x, y: moveVelRef.current.y, z: moveVelRef.current.z },
-          firstPersonMode,
-          sceneReady: !!sc,
-        };
-      }
-
       if(inputLen>0){
         moveTargetActiveRef.current=false;
-        const rightDir=new THREE.Vector3().crossVectors(moveDir,new THREE.Vector3(0,1,0)).normalize();
+        const rightDir=rightDirRef.current.crossVectors(moveDir,worldUpRef.current).normalize();
         const desiredVx=(rightDir.x*(inputSide/inputLen))+(moveDir.x*(inputForward/inputLen));
         const desiredVz=(rightDir.z*(inputSide/inputLen))+(moveDir.z*(inputForward/inputLen));
         const desiredSpeed=sprintRef.current?6.6:4.4;
         moveVelRef.current.x+=(desiredVx*desiredSpeed-moveVelRef.current.x)*Math.min(1,dt*13);
         moveVelRef.current.z+=(desiredVz*desiredSpeed-moveVelRef.current.z)*Math.min(1,dt*13);
         charFacingYawRef.current=Math.atan2(desiredVx,desiredVz);
-        if (typeof window !== "undefined") {
-          const win = window as any;
-          win.__filmNFinDebug = win.__filmNFinDebug || {};
-          win.__filmNFinDebug.lastMoveCalc = {
-            desiredVx,
-            desiredVz,
-            desiredSpeed,
-            moveVel: { x: moveVelRef.current.x, y: moveVelRef.current.y, z: moveVelRef.current.z },
-            charFacingYaw: charFacingYawRef.current,
-          };
-        }
       } else if(moveTargetActiveRef.current){
         const dx=target.x-CHAR_POS.x;
         const dz=target.z-CHAR_POS.z;
@@ -1511,31 +1925,39 @@ export default function App() {
       const nextZ=CHAR_POS.z+moveVelRef.current.z*dt;
       const clamped=clampToMap(nextX,nextZ);
       const currentOnLand=onLand(CHAR_POS.x,CHAR_POS.z,0);
-      const canEnterWater=onLand(clamped.x,clamped.z,0.45) || (currentOnLand && onLand(clamped.x,clamped.z,0));
-      if (typeof window !== "undefined") {
-        const win = window as any;
-        win.__filmNFinDebug = win.__filmNFinDebug || {};
-        win.__filmNFinDebug.movementTest = {
-          nextX,
-          nextZ,
-          clamped,
-          canEnterWater,
-          currentOnLand,
-          inPondAtNext: !onLand(nextX,nextZ,0),
-          onLandAtCurrent: onLand(CHAR_POS.x,CHAR_POS.z,0.45),
-          onLandAtCurrentNoPad: currentOnLand,
-          charPos: { x: CHAR_POS.x, y: CHAR_POS.y, z: CHAR_POS.z },
-        };
-      }
-      if(clamped.x!==nextX || clamped.z!==nextZ || !canEnterWater){
-        moveVelRef.current.x=0;
-        moveVelRef.current.z=0;
-      } else {
+      const canWalkTo=(x:number,z:number)=>{
+        const canEnterWater=onLand(x,z,0.45)||(currentOnLand&&onLand(x,z,0));
+        if(!canEnterWater) return false;
+        return !sc?.worldColliders.some(collider=>Math.hypot(x-collider.x,z-collider.z)<collider.radius+0.34);
+      };
+      if(canWalkTo(clamped.x,clamped.z)){
         CHAR_POS.x=clamped.x;
         CHAR_POS.z=clamped.z;
+      } else {
+        let slid=false;
+        const xOnly=clampToMap(nextX,CHAR_POS.z);
+        if(canWalkTo(xOnly.x,xOnly.z)){
+          CHAR_POS.x=xOnly.x;
+          slid=true;
+        } else {
+          moveVelRef.current.x=0;
+        }
+        const zOnly=clampToMap(CHAR_POS.x,nextZ);
+        if(canWalkTo(zOnly.x,zOnly.z)){
+          CHAR_POS.z=zOnly.z;
+          slid=true;
+        } else {
+          moveVelRef.current.z=0;
+        }
+        if(moveTargetActiveRef.current&&!slid) moveTargetActiveRef.current=false;
       }
-      CHAR_POS.y=getTerrainHeight(CHAR_POS.x,CHAR_POS.z)-0.22;
-      ROD_TIP.set(CHAR_POS.x+0.6,CHAR_POS.y+3.18,CHAR_POS.z-0.5);
+      CHAR_POS.y=getTerrainHeight(CHAR_POS.x,CHAR_POS.z)-CHAR_FOOT_HEIGHT;
+      const facing=charFacingYawRef.current;
+      ROD_TIP.set(
+        CHAR_POS.x+0.8*Math.cos(facing)+0.7*Math.sin(facing),
+        CHAR_POS.y+3.96,
+        CHAR_POS.z-0.8*Math.sin(facing)+0.7*Math.cos(facing),
+      );
     }
 
     if(["fishing","bite","reeling"].includes(gs.phase)){
@@ -1552,26 +1974,30 @@ export default function App() {
         setViewCreature(null);
         setViewSize(0);
         setUiPhase("idle");
-        setBiteScreenPos(null);
         addFloatText(CHAR_POS.x,CHAR_POS.y+3.0,CHAR_POS.z,"Line snapped!","#ff7070");
         audioRef.current?.playMiss();
       }
     }
 
-    // Ambient particles
-    if(Math.random()<dt*2.5&&gs.particles.filter(p=>p.type==="pollen").length<28){
-      gs.particles.push({x:(Math.random()-0.5)*24,y:0.5+Math.random()*3.5,z:-1-Math.random()*14,vx:(Math.random()-0.5)*0.4,vy:0.12+Math.random()*0.22,vz:(Math.random()-0.5)*0.18,life:3+Math.random()*5,maxLife:8,r:1,g:0.96,b:0.6,sz:0.07+Math.random()*0.055,type:"pollen"});
+    // Ambient particles share the capped Points buffer and fade with the time-of-day palette.
+    const dayFx=dayFxRef.current;
+    const quality= settingsRef.current.qualityPreset;
+    const particleScale=quality==="Low"?0.45:quality==="Medium"?0.72:quality==="Ultra"?1.1:1;
+    const pollenLimit=Math.round(28*particleScale*dayFx.pollen);
+    const fireflyLimit=Math.round(12*particleScale*dayFx.fireflies);
+    if(pollenLimit>0&&Math.random()<dt*2.5*dayFx.pollen&&countParticles(gs,"pollen")<pollenLimit){
+      pushParticle(gs,{x:(Math.random()-0.5)*24,y:0.5+Math.random()*3.5,z:-1-Math.random()*14,vx:(Math.random()-0.5)*0.4,vy:0.12+Math.random()*0.22,vz:(Math.random()-0.5)*0.18,life:3+Math.random()*5,maxLife:8,r:1,g:0.96,b:0.6,sz:0.07+Math.random()*0.055,type:"pollen"});
     }
-    // Fireflies
-    if(Math.random()<dt&&gs.particles.filter(p=>p.type==="firefly").length<12){
-      gs.particles.push({x:(Math.random()-0.5)*22,y:0.5+Math.random()*2.5,z:-0.5-Math.random()*12,vx:(Math.random()-0.5)*0.55,vy:(Math.random()-0.5)*0.28,vz:(Math.random()-0.5)*0.38,life:2+Math.random()*4,maxLife:6,r:0.55,g:1,b:0.3,sz:0.1+Math.random()*0.09,type:"firefly"});
+    if(fireflyLimit>0&&Math.random()<dt*dayFx.fireflies&&countParticles(gs,"firefly")<fireflyLimit){
+      pushParticle(gs,{x:(Math.random()-0.5)*22,y:0.5+Math.random()*2.5,z:-0.5-Math.random()*12,vx:(Math.random()-0.5)*0.55,vy:(Math.random()-0.5)*0.28,vz:(Math.random()-0.5)*0.38,life:2+Math.random()*4,maxLife:6,r:0.55,g:1,b:0.3,sz:0.1+Math.random()*0.09,type:"firefly"});
     }
     // Campfire sparks (origin = campfire position -3.8, ~0.8, 4.0)
     if(Math.random()<dt*6){
-      gs.particles.push({x:-3.8+(Math.random()-0.5)*0.4,y:0.8+Math.random()*0.3,z:4.0+(Math.random()-0.5)*0.4,vx:(Math.random()-0.5)*0.8,vy:1.5+Math.random()*2.5,vz:(Math.random()-0.5)*0.8,life:0.4+Math.random()*0.5,maxLife:0.9,r:1,g:0.45+Math.random()*0.4,b:0.05,sz:0.05+Math.random()*0.07,type:"spark"});
+      pushParticle(gs,{x:-3.8+(Math.random()-0.5)*0.4,y:0.8+Math.random()*0.3,z:4.0+(Math.random()-0.5)*0.4,vx:(Math.random()-0.5)*0.8,vy:1.5+Math.random()*2.5,vz:(Math.random()-0.5)*0.8,life:0.4+Math.random()*0.5,maxLife:0.9,r:1,g:0.45+Math.random()*0.4,b:0.05,sz:0.05+Math.random()*0.07,type:"spark"});
     }
 
-    gs.particles=gs.particles.filter(p=>{
+    for(let i=0;i<gs.particles.length;){
+      const p=gs.particles[i];
       p.x+=p.vx*dt*60; p.y+=p.vy*dt*60; p.z+=p.vz*dt*60;
       if(p.type==="splash"||p.type==="spark") p.vy-=0.07*dt*60;
       if(p.type==="fishTrail"){
@@ -1596,27 +2022,44 @@ export default function App() {
       }
       if(p.type==="pollen"){ p.vx+=Math.sin(gs.time*1.7+p.z*0.1)*0.012; }
       if(p.type==="firefly"){ p.vx+=Math.sin(gs.time*1.3+p.z*0.06)*0.018; p.vy+=Math.cos(gs.time+p.x*0.05)*0.012; }
-      p.life-=dt; return p.life>0&&p.y>-3;
-    });
+      p.life-=dt;
+      if(p.life>0&&p.y>-3) i++;
+      else gs.particles.splice(i,1);
+    }
 
-    gs.floatTexts=gs.floatTexts.filter(ft=>{
-      ft.sy-=ft.vy*dt*55; ft.life-=dt; ft.scale=Math.min(1,ft.scale+dt*8); return ft.life>0;
-    });
+    for(let i=gs.floatTexts.length-1;i>=0;i--){
+      const ft=gs.floatTexts[i];
+      ft.sy-=ft.vy*dt*55;
+      ft.life-=dt;
+      ft.scale=Math.min(1,ft.scale+dt*8);
+      if(ft.life<=0){
+        ft.element?.remove();
+        gs.floatTexts.splice(i,1);
+      } else if(ft.element){
+        ft.element.style.left=`${ft.sx}px`;
+        ft.element.style.top=`${ft.sy}px`;
+        ft.element.style.opacity=`${Math.min(1,(ft.life/ft.maxLife)*2.5)*ft.scale}`;
+        ft.element.style.transform=`translate(-50%,-50%) scale(${ft.scale})`;
+      }
+    }
 
     switch(gs.phase){
       case "charging":
         gs.chargeLevel=Math.min(1,settings.defaultCastStrength+(gs.time-gs.chargeStartTime)/1.8*(1-settings.defaultCastStrength));
-        setChargeUI(gs.chargeLevel);
+        if(chargeFillRef.current){
+          chargeFillRef.current.style.width=`${gs.chargeLevel*100}%`;
+          chargeFillRef.current.style.background=gs.chargeLevel<0.45?"#508030":gs.chargeLevel<0.8?"#e09030":"#c83818";
+        }
         scaledCastTarget.current.copy(getScaledTarget());
         break;
       case "casting":{
         gs.castAnimT+=dt*2.4;
         const p=Math.min(1,gs.castAnimT),ease=1-(1-p)*(1-p);
-        bobberPos.current.lerpVectors(ROD_TIP,scaledCastTarget.current,ease);
-        bobberPos.current.y=ROD_TIP.y*(1-ease)+scaledCastTarget.current.y*ease+Math.sin(p*Math.PI)*3.5*gs.chargeLevel;
+        bobberPos.current.lerpVectors(castOriginRef.current,scaledCastTarget.current,ease);
+        bobberPos.current.y=castOriginRef.current.y*(1-ease)+scaledCastTarget.current.y*ease+Math.sin(p*Math.PI)*3.5*gs.chargeLevel;
         if(p>=1){
           gs.phase="fishing"; gs.bobberLanded=true;
-          gs.biteDelay=5 + Math.random()*25; gs.biteTimer=0;
+          gs.biteDelay=(5 + Math.random()*25)*(ownedItems.has("cozy_blanket")?0.8:1); gs.biteTimer=0;
           bobberPos.current.copy(scaledCastTarget.current);
           gs.slash={x:scaledCastTarget.current.x,z:scaledCastTarget.current.z,dir:Math.random()*Math.PI*2,life:0.22,maxLife:0.22};
           spawnSplash3D(scaledCastTarget.current.x,scaledCastTarget.current.z,16);
@@ -1627,7 +2070,7 @@ export default function App() {
       case "fishing":
         bobberPos.current.y=Math.sin(gs.time*2.1)*0.065;
         if(Math.random()<dt*1.8){
-          gs.particles.push({x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
+          pushParticle(gs,{x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
         }
         const timeUntilBite = gs.biteDelay - gs.biteTimer;
         if(timeUntilBite < 2.2 && Math.random() < dt*1.6){
@@ -1641,13 +2084,22 @@ export default function App() {
           }
         }
         gs.biteTimer+=dt;
+        const biteProgress=Math.max(0,Math.min(1,gs.biteTimer/gs.biteDelay));
+        if(biteProgressRef.current) biteProgressRef.current.style.transform=`scaleX(${biteProgress})`;
+        if(biteCountdownRef.current) biteCountdownRef.current.textContent=`${Math.max(0,Math.ceil(gs.biteDelay-gs.biteTimer))}s`;
         if(gs.biteTimer>=gs.biteDelay){ gs.phase="bite"; gs.biteWindow=0; audioRef.current?.playBite(); if(settings.vibration) navigator.vibrate?.(90); spawnSplash3D(bobberPos.current.x,bobberPos.current.z,12); gs.shakeAmt=9; setUiPhase("bite"); }
+        if(biteBubbleRef.current&& !firstPersonMode && settings.bobberIndicator){
+          const pos=project3D(bobberScreenWorldRef.current.copy(bobberPos.current).setY(1.6),projectPointRef.current);
+          biteBubbleRef.current.style.display="flex";
+          biteBubbleRef.current.style.left=`${pos.x}px`;
+          biteBubbleRef.current.style.top=`${pos.y-55}px`;
+        }
         break;
       case "bite":
         gs.biteWindow+=dt;
         bobberPos.current.y=-(Math.sin(gs.time*10)*0.16+0.13);
         const biteWindowLimit=(settings.fishingAssist?2.5:1.6)*(ownedItems.has("comfy_chair")?1.5:1);
-        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=5+Math.random()*25; addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); setBiteScreenPos(null); }
+        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=(5+Math.random()*25)*(ownedItems.has("cozy_blanket")?0.8:1); addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); }
         break;
       case "reeling": {
         const rar=gs.currentCreature?.rarity??"common";
@@ -1669,8 +2121,16 @@ export default function App() {
           gs.reelHoldTime=Math.max(0,gs.reelHoldTime-dt*0.5);
           gs.reelStallTime+=dt;
         }
-        setReelUI({meter:gs.reelMeter,target:gs.reelTarget,targetSize:gs.reelTargetSize,holdPct:Math.min(1,gs.reelHoldTime/holdNeeded),visMeter:reelMeterVisRef.current,visTarget:reelTargetVisRef.current});
-        if(settings.holdToReel&&gs.mouseDown){ gs.reelMeter=Math.min(1,gs.reelMeter+0.18*dt); }
+        if(settings.holdToReel&&gs.mouseDown){
+          reelMeterVisRef.current=Math.min(1,reelMeterVisRef.current+0.18*dt);
+          gs.reelMeter=reelMeterVisRef.current;
+        }
+        if(reelMeterFillRef.current) reelMeterFillRef.current.style.left=`calc(${reelMeterVisRef.current*100}% - 8px)`;
+        if(reelTargetRef.current){
+          reelTargetRef.current.style.left=`${(reelTargetVisRef.current-gs.reelTargetSize*0.5)*100}%`;
+          reelTargetRef.current.style.width=`${gs.reelTargetSize*100}%`;
+        }
+        if(reelHoldFillRef.current) reelHoldFillRef.current.style.width=`${Math.min(1,gs.reelHoldTime/holdNeeded)*100}%`;
         if(gs.reelHoldTime>=holdNeeded){ gs.phase="caught"; gs.creatureT+=0; audioRef.current?.playSuccess(); if(settings.vibration) navigator.vibrate?.([50,40,80]); if(gs.currentCreature?.rarity==="legendary") audioRef.current?.playLegendary(); setViewCreature(gs.currentCreature); setViewSize(gs.currentSizeCm); setUiPhase("caught"); }
         else if(gs.reelStallTime>=stallLimit){
           gs.phase="idle";
@@ -1685,7 +2145,6 @@ export default function App() {
           addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow! Fish got away","#ff7070");
           audioRef.current?.playMiss();
           setUiPhase("idle");
-          setBiteScreenPos(null);
         }
         break;
       }
@@ -1696,24 +2155,23 @@ export default function App() {
         break;
     }
 
-    setFlashUI(gs.flashAlpha);
-    setFloatTextsUI([...gs.floatTexts]);
-    if(!firstPersonMode&&gs.phase==="bite"&&settings.bobberIndicator) setBiteScreenPos(project3D(new THREE.Vector3(bobberPos.current.x,1.6,bobberPos.current.z)));
-    else setBiteScreenPos(null);
+    if(flashRef.current) flashRef.current.style.opacity=String(gs.flashAlpha);
+    if(gs.phase!=="bite"&&biteBubbleRef.current) biteBubbleRef.current.style.display="none";
+    if(gs.phase!=="fishing"&&biteProgressRef.current) biteProgressRef.current.style.transform="scaleX(0)";
   },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength,firstPersonMode]);
 
   // ── render3D ─────────────────────────────────────────────
   const render3D=useCallback((dt:number)=>{
     const sc=threeRef.current; if(!sc) return;
     const gs=gsRef.current,t=gs.time;
-    const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,waterMesh,ambientLight,sun,hemiLight,fireOuter,fireInner,campLight,lanternLight,fishShadows,charGroup,charShadow}=sc;
+    const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,godRays,lilyPads,starMat,grassMesh,grassMaxCount,grassWindTime,treeWindTime,waterMesh,waterUniforms,foamMesh,ambientLight,sun,hemiLight,canopyMaterials,fireOuter,fireInner,campLight,lanternLight,tentLight,tentGlow,fishShadows,charGroup,charShadow,skyUniforms,sunDisc,sunGlow,moonDisc,moonGlow,cloudMaterials}=sc;
 
     // ── Character lerp to CHAR_POS ───────────────────────────────
     charLerpRef.current.lerp(CHAR_POS,0.08);
     charGroup.visible=!firstPersonMode;
     charShadow.visible=!firstPersonMode;
 
-    const walkDir=new THREE.Vector3(moveVelRef.current.x,0,moveVelRef.current.z);
+    const walkDir=renderWalkDirRef.current.set(moveVelRef.current.x,0,moveVelRef.current.z);
     if(walkDir.lengthSq()>0.0001){
       const targetYaw=Math.atan2(walkDir.x,walkDir.z);
       charFacingYawRef.current=THREE.MathUtils.lerp(charFacingYawRef.current,targetYaw,0.18);
@@ -1732,9 +2190,8 @@ export default function App() {
     const inputMoving=Boolean(moveKeysRef.current.forward||moveKeysRef.current.back||moveKeysRef.current.left||moveKeysRef.current.right);
     const isWalking=walkSpeed>0.03 || inputMoving || moveTargetActiveRef.current;
     const walkPhase=isWalking ? t*11.5 + walkSpeed*0.8 : 0;
-    const bobAmount=isWalking ? Math.sin(walkPhase)*0.04 + walkSpeed*0.008 : 0;
-    charGroup.position.set(charLerpRef.current.x, charLerpRef.current.y + bobAmount, charLerpRef.current.z);
-    charShadow.position.set(charLerpRef.current.x,0.34,charLerpRef.current.z+0.1);
+    charGroup.position.copy(charLerpRef.current);
+    charShadow.position.set(charLerpRef.current.x,getTerrainHeight(charLerpRef.current.x,charLerpRef.current.z)+0.025,charLerpRef.current.z);
 
     const bodyRoot=charGroup.getObjectByName("bodyRoot") as THREE.Group|undefined;
     const leftLegRoot=charGroup.getObjectByName("leftLegRoot") as THREE.Group|undefined;
@@ -1765,49 +2222,83 @@ export default function App() {
       rightArmRoot.rotation.x=THREE.MathUtils.damp(rightArmRoot.rotation.x,isWalking?rightArmSwing:0,0.2,1/60);
     }
 
-    // ── Day/Night cycle (1200s = 20 min full cycle, starts at night) ──
+    // ── Continuous day/night palette ─────────────────────────────
     const dnt=(dayTimeRef.current+gs.time/1200)%1;
     const ds=getDayState(dnt);
+    dayFxRef.current.pollen=ds.pollen;
+    dayFxRef.current.fireflies=ds.fireflies;
+    charShadow.scale.set(0.88+ds.shadowRadius*0.08,0.88+ds.shadowRadius*0.08,0.55);
+    (charShadow.material as THREE.ShaderMaterial).uniforms.uOpacity.value=0.22+ds.shadowRadius*0.025;
     ambientLight.color.setHex(ds.ambCol); ambientLight.intensity=ds.ambInt;
     sun.color.setHex(ds.sunCol); sun.intensity=ds.sunInt;
     sun.position.set(ds.sunX,ds.sunY,ds.sunZ);
-    hemiLight.color.setHex(ds.ambCol); hemiLight.groundColor.setHex(ds.fogCol); hemiLight.intensity=ds.ambInt*0.55;
-    (scene.fog as THREE.FogExp2).color.setHex(ds.fogCol);
-    if(skyRef.current){
-      skyRef.current.style.background=ds.skyGrad;
-    }
+    skyUniforms.uSkyTop.value.setHex(ds.skyTop);
+    skyUniforms.uSkyUp.value.setHex(ds.skyUp);
+    skyUniforms.uSkyMid.value.setHex(ds.skyMid);
+    skyUniforms.uSkyBot.value.setHex(ds.skyBot);
+    skyUniforms.uSunColor.value.setHex(ds.sunCol);
+    skyUniforms.uSunDirection.value.set(ds.sunX,ds.sunY,ds.sunZ).normalize();
+    skyUniforms.uSunGlow.value=ds.sunDisc;
+    skyUniforms.uMoonDirection.value.set(ds.moonX,ds.moonY,ds.moonZ).normalize();
+    skyUniforms.uMoonGlow.value=ds.moonDisc;
+    sunDisc.position.copy(skyUniforms.uSunDirection.value).multiplyScalar(145);
+    sunGlow.position.copy(sunDisc.position);
+    moonDisc.position.copy(skyUniforms.uMoonDirection.value).multiplyScalar(145);
+    moonGlow.position.copy(moonDisc.position);
+    sunDisc.visible=ds.sunDisc>0.01;
+    sunGlow.visible=ds.sunDisc>0.01;
+    moonDisc.visible=ds.moonDisc>0.01;
+    moonGlow.visible=ds.moonDisc>0.01;
+    (sunDisc.material as THREE.MeshBasicMaterial).color.setHex(ds.sunCol);
+    (sunGlow.material as THREE.MeshBasicMaterial).color.setHex(ds.sunCol);
+    (sunGlow.material as THREE.MeshBasicMaterial).opacity=0.16*ds.sunDisc;
+    (moonGlow.material as THREE.MeshBasicMaterial).opacity=0.09*ds.moonDisc;
+    cloudMaterials.forEach(material=>{
+      material.opacity=ds.clouds*0.65;
+      material.color.setHex(ds.sunCol).lerp(CLOUD_NEUTRAL,0.58);
+    });
+    hemiLight.color.setHex(ds.hemiSky); hemiLight.groundColor.setHex(ds.hemiGround); hemiLight.intensity=ds.hemiInt;
+    const fog=scene.fog as THREE.FogExp2;
+    fog.color.setHex(ds.fogCol);
+    fog.density=ds.fogDensity*(1.2-settingsRef.current.fogRange*0.45);
+    renderer.toneMappingExposure=ds.exposure;
+    starMat.opacity=ds.starOp;
+    canopyMaterials.forEach(material=>{material.emissiveIntensity=ds.leafGlow*0.72;});
+    treeWindTime.value=t;
+    grassWindTime.value=t*0.72;
+    const quality= settingsRef.current.qualityPreset;
+    grassMesh.count=Math.floor(grassMaxCount*(quality==="Low"?0.45:quality==="Medium"?0.72:1));
+    godRays.forEach((ray,i)=>{
+      ray.mesh.visible=i<(settingsRef.current.qualityPreset==="Low"?1:3);
+      ray.material.color.setHex(ds.sunCol);
+      ray.material.opacity=ds.rays*0.07;
+    });
 
-    // Flat water surface with a gentle animated shimmer.
-    const shimmer=0.04+Math.sin(t*1.1)*0.02+Math.sin(t*1.7)*0.015;
+    // Vertex motion and phase-tinted Fresnel/foam/glints are carried by one water draw.
+    const shimmer=0.015+Math.sin(t*0.72)*0.006+Math.sin(t*1.13)*0.004;
     const wMat=waterMesh.material as THREE.MeshPhongMaterial;
-    const nightBlend=Math.max(0,ds.starOp*0.4);
-    const dayR=Math.round(lerp3(30,18,nightBlend));
-    const dayG=Math.round(lerp3(90,60,nightBlend));
-    const dayB=Math.round(lerp3(180,120,nightBlend));
-    wMat.color.setRGB((dayR+shimmer*30)/255,(dayG+shimmer*20)/255,(dayB+shimmer*10)/255);
-    wMat.opacity=0.88+shimmer*0.06;
-    camera.fov=settings.fov;
-    camera.updateProjectionMatrix();
-    renderer.shadowMap.enabled=settings.shadows;
-    (scene.fog as THREE.FogExp2).density=0.013*(1.25-settings.viewDistance*0.5);
-    const qualityScale={Low:0.65,Medium:0.82,High:1,Ultra:1.25}[settings.qualityPreset];
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio,2)*qualityScale*(settings.antiAliasing?1:0.75));
-    const resolutionMatch=/^(\d+)x(\d+)$/.exec(settings.resolution);
-    if(resolutionMatch){
-      const resolutionScale=Math.min(1,parseInt(resolutionMatch[1],10)/window.innerWidth);
-      renderer.setSize(window.innerWidth*resolutionScale,window.innerHeight*resolutionScale,false);
-    }
-
+    wMat.color.setHex(ds.waterCol);
+    wMat.opacity=0.92+shimmer;
+    waterUniforms.uPondTime.value=t;
+    waterUniforms.uPondWave.value=0.012+ds.caustics*0.009;
+    waterUniforms.uPondFoam.value=ds.foam;
+    waterUniforms.uPondCaustics.value=ds.caustics;
+    waterUniforms.uPondRimColor.value.setHex(ds.waterCol).lerp(WATER_RIM_HIGHLIGHT,0.48);
+    waterUniforms.uPondGlintColor.value.setHex(ds.sunCol);
+    waterUniforms.uPondSunDirection.value.set(ds.sunX,ds.sunY,ds.sunZ).normalize();
+    (foamMesh.material as THREE.MeshBasicMaterial).opacity=0.15+ds.foam*0.09;
+    lilyPads.forEach(pad=>{pad.group.position.y=Math.sin(t*0.86+pad.phase)*0.035;});
     // Campfire animation
     const fs=0.88+Math.sin(t*8.2)*0.12+Math.sin(t*13.5)*0.06;
     fireOuter.scale.set(fs,0.82+Math.sin(t*7.8)*0.18,fs);
     fireInner.scale.set(fs*0.9,0.78+Math.sin(t*11)*0.22,fs*0.9);
-    // Campfire stronger at night, dimmer at noon
-    const campBase=lerp3(7,2,Math.max(0,Math.min(1,(ds.ambInt-0.3)/0.65)));
     const lampBoost=ownedItems.has("night_lamp")?1.25:1;
-    campLight.intensity=(campBase+Math.sin(t*8.3)*campBase*0.14+Math.sin(t*11.7)*campBase*0.08)*lampBoost;
+    const campBase=2.0+ds.lantern*3.8;
+    campLight.intensity=(campBase+Math.sin(t*8.3)*campBase*0.12+Math.sin(t*11.7)*campBase*0.06)*lampBoost;
     campLight.color.setHSL(0.07+Math.sin(t*3)*0.02,1,0.55+Math.sin(t*7)*0.05);
-    lanternLight.intensity=(2.2+Math.sin(t*3.2)*0.25)*lampBoost;
+    lanternLight.intensity=(0.18+ds.lantern*(2.1+Math.sin(t*3.2)*0.18))*lampBoost;
+    tentLight.intensity=ds.lantern*1.35;
+    (tentGlow.material as THREE.MeshBasicMaterial).opacity=ds.lantern*0.85;
 
     // Fish shadows
     fishShadows.forEach(fs=>{
@@ -1826,10 +2317,16 @@ export default function App() {
     fishLine.visible=showBobber;
     if(fishLine.visible){
       const bp=bobberPos.current;
-      const mid=new THREE.Vector3((ROD_TIP.x+bp.x)*0.5,Math.max(ROD_TIP.y,bp.y+1.5)+1.4,(ROD_TIP.z+bp.z)*0.5);
-      const curve=new THREE.QuadraticBezierCurve3(ROD_TIP,mid,bp);
-      lineGeo.setFromPoints(curve.getPoints(21));
-      (lineGeo.attributes.position as THREE.BufferAttribute).needsUpdate=true;
+      const lineOrigin=gs.phase==="casting"?castOriginRef.current:ROD_TIP;
+      const midX=(lineOrigin.x+bp.x)*0.5;
+      const midY=Math.max(lineOrigin.y,bp.y+1.5)+1.4;
+      const midZ=(lineOrigin.z+bp.z)*0.5;
+      const positions=lineGeo.attributes.position as THREE.BufferAttribute;
+      for(let i=0;i<22;i++){
+        const u=i/21,v=1-u;
+        positions.setXYZ(i,v*v*lineOrigin.x+2*v*u*midX+u*u*bp.x,v*v*lineOrigin.y+2*v*u*midY+u*u*bp.y,v*v*lineOrigin.z+2*v*u*midZ+u*u*bp.z);
+      }
+      positions.needsUpdate=true;
     }
 
     // Trajectory arc during charging
@@ -1837,21 +2334,42 @@ export default function App() {
     arcLine.visible=showArc; aimDot.visible=showArc;
     if(showArc){
       const sc2=scaledCastTarget.current;
-      const arcH=3.2*gs.chargeLevel;
-      const mid=new THREE.Vector3((ROD_TIP.x+sc2.x)*0.5,Math.max(ROD_TIP.y,0)+arcH+0.5,(ROD_TIP.z+sc2.z)*0.5);
-      const curve=new THREE.QuadraticBezierCurve3(ROD_TIP,mid,sc2);
-      arcGeo.setFromPoints(curve.getPoints(23));
-      arcLine.computeLineDistances();
-      (arcGeo.attributes.position as THREE.BufferAttribute).needsUpdate=true;
+      const arcH=3.5*gs.chargeLevel;
+      const midX=(ROD_TIP.x+sc2.x)*0.5;
+      const midY=Math.max(ROD_TIP.y,0)+arcH+0.5;
+      const midZ=(ROD_TIP.z+sc2.z)*0.5;
+      const positions=arcGeo.attributes.position as THREE.BufferAttribute;
+      const distances=arcGeo.attributes.lineDistance as THREE.BufferAttribute;
+      let distance=0;
+      for(let i=0;i<24;i++){
+        const u=i/23,v=1-u;
+        const x=v*v*ROD_TIP.x+2*v*u*midX+u*u*sc2.x;
+        const y=v*v*ROD_TIP.y+2*v*u*midY+u*u*sc2.y;
+        const z=v*v*ROD_TIP.z+2*v*u*midZ+u*u*sc2.z;
+        if(i>0) distance+=Math.hypot(x-positions.getX(i-1),y-positions.getY(i-1),z-positions.getZ(i-1));
+        positions.setXYZ(i,x,y,z);
+        distances.setX(i,distance);
+      }
+      positions.needsUpdate=true;
+      distances.needsUpdate=true;
       aimDot.position.set(sc2.x,0.05,sc2.z);
       (aimDot.material as THREE.MeshBasicMaterial).opacity=0.35+gs.chargeLevel*0.5;
     }
 
     // Ripple rings
-    const showRipples=gs.bobberLanded&&["fishing","bite"].includes(gs.phase);
+    const showRipples=gs.bobberLanded&&(gs.phase==="fishing"||gs.phase==="bite");
+    const rippleAge=gs.time-ripplePulseRef.current;
+    const rippleBurst=showRipples&&rippleAge<1.8;
     rippleRings.forEach((ring,i)=>{
-      ring.visible=showRipples;
-      if(showRipples){ const ph=((t*0.48+i/3)%1),s=0.4+ph*5; ring.scale.set(s,s,s); (ring.material as THREE.MeshBasicMaterial).opacity=(1-ph)*0.3; ring.position.set(bobberPos.current.x,0.01,bobberPos.current.z); }
+      const pulseT=rippleAge-i*0.2;
+      const ph=rippleBurst?Math.max(0,Math.min(1,pulseT/1.45)):((t*0.24+i/3)%1);
+      ring.visible=showRipples&&(!rippleBurst||pulseT>=0);
+      if(ring.visible){
+        const s=0.3+ph*(rippleBurst?5.8:4.5);
+        ring.scale.set(s,s,s);
+        (ring.material as THREE.MeshBasicMaterial).opacity=(1-ph)*(rippleBurst?0.46:0.14)*ds.foam;
+        ring.position.set(bobberPos.current.x,0.01,bobberPos.current.z);
+      }
     });
 
     const splashSlashObj=threeRef.current?.splashSlash;
@@ -1859,9 +2377,10 @@ export default function App() {
       const slash=gs.slash;
       const progress=1-slash.life/slash.maxLife;
       const length=0.9 + progress*0.3;
-      const start=new THREE.Vector3(slash.x,0.05,slash.z);
-      const end=new THREE.Vector3(slash.x+Math.cos(slash.dir)*length,0.05,slash.z+Math.sin(slash.dir)*length);
-      (splashSlashObj.geometry as THREE.BufferGeometry).setFromPoints([start,end]);
+      const positions=(splashSlashObj.geometry as THREE.BufferGeometry).attributes.position as THREE.BufferAttribute;
+      positions.setXYZ(0,slash.x,0.05,slash.z);
+      positions.setXYZ(1,slash.x+Math.cos(slash.dir)*length,0.05,slash.z+Math.sin(slash.dir)*length);
+      positions.needsUpdate=true;
       (splashSlashObj.material as THREE.LineBasicMaterial).opacity = Math.max(0,1 - progress*1.4);
       splashSlashObj.visible=true;
       gs.slash.life-=dt;
@@ -1879,89 +2398,35 @@ export default function App() {
     pGeo.attributes.position.needsUpdate=true; pGeo.attributes.color.needsUpdate=true; pGeo.attributes.size.needsUpdate=true;
     pSys.visible=n>0;
 
-    // Mist
-    mistMeshes.forEach((m,i)=>{ m.position.x+=Math.sin(t*0.08+i*1.1)*0.003; (m.material as THREE.MeshBasicMaterial).opacity=0.03+Math.sin(t*0.12+i)*0.012; });
+    // Low, drifting pond mist is sparse on lower quality presets.
+    const mistCount=settingsRef.current.qualityPreset==="Low"?2:settingsRef.current.qualityPreset==="Medium"?4:6;
+    mistMeshes.forEach((m,i)=>{
+      m.visible=i<mistCount&&ds.mist>0.01;
+      m.position.x=Math.cos(i/6*Math.PI*2)*2.5+Math.sin(t*0.08+i*1.1)*0.24;
+      m.position.y=0.18+i*0.14+Math.sin(t*0.17+i)*0.035;
+      const material=m.material as THREE.MeshBasicMaterial;
+      material.color.setHex(ds.fogCol);
+      material.opacity=ds.mist*(0.018+i*0.003)*(0.85+Math.sin(t*0.12+i)*0.15);
+    });
 
     controls.enabled=!firstPersonMode;
     if(firstPersonMode){
-      const eyeWorld=charLerpRef.current.clone().add(new THREE.Vector3(0,1.72,0));
+      const eyeWorld=eyeWorldRef.current.copy(charLerpRef.current);
+      eyeWorld.y+=1.72;
       camera.position.copy(eyeWorld);
       camera.rotation.order="YXZ";
       camera.rotation.set(fpLookPitchRef.current, fpLookYawRef.current, 0);
-      camera.position.add(new THREE.Vector3(0,0,-0.08).applyEuler(camera.rotation));
+      camera.position.add(firstPersonOffsetRef.current.set(0,0,-0.08).applyEuler(camera.rotation));
     } else {
       // Camera shake
       if(gs.shakeAmt>0.5){ camera.position.x+=((Math.random()-0.5)*gs.shakeAmt*0.018); camera.position.z+=((Math.random()-0.5)*gs.shakeAmt*0.018); }
+      cameraFollowTargetRef.current.set(charLerpRef.current.x,charLerpRef.current.y+1.0,charLerpRef.current.z);
+      controls.target.lerp(cameraFollowTargetRef.current,Math.min(1,dt*3.5));
       controls.update();
     }
 
-    if(skyRef.current || starsRef.current){
-      const skyDir=new THREE.Vector3();
-      camera.getWorldDirection(skyDir);
-      const rawYaw=Math.atan2(skyDir.x,-skyDir.z);
-      const yawDelta=normalizeAngle(rawYaw-skyYawRef.current);
-      skyYawRef.current += yawDelta;
-      const pitch=Math.atan2(skyDir.y,Math.hypot(skyDir.x,skyDir.z));
-
-      if(skyRef.current){
-        const skyShiftX=skyYawRef.current*28;
-        const skyShiftY=pitch*16;
-        skyRef.current.style.transform=`translate3d(${skyShiftX}px,${skyShiftY}px,0)`;
-        skyRef.current.style.backgroundPosition=`${50+skyShiftX*0.08}% ${50+skyShiftY*0.06}%`;
-      }
-
-      if(starsRef.current){
-        const starShiftX=skyYawRef.current*42;
-        const starShiftY=pitch*24;
-        starsRef.current.style.opacity=`${Math.max(0, Math.min(1, ds.starOp))}`;
-        starsRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
-        starsRef.current.style.backgroundPosition=`${50+starShiftX*0.12}% ${50+starShiftY*0.1}%`;
-      }
-      if(shootingStarsContainerRef.current){
-        const starShiftX=skyYawRef.current*42;
-        const starShiftY=pitch*24;
-        shootingStarsContainerRef.current.style.transform=`translate3d(${starShiftX}px,${starShiftY}px,0)`;
-      }
-      const starVisibility = Math.max(0, Math.min(1, ds.starOp));
-      const nightActive = starVisibility > 0.2;
-      const spawnChance = dt * 0.08 * starVisibility;
-      if(nightActive && Math.random() < spawnChance && shootingStarsRef.current.length < 6){
-        const fromLeft = Math.random() < 0.5;
-        const entryX = fromLeft ? -0.12 : 1.12;
-        const entryY = 0.05 + Math.random() * 0.25;
-        const angle = fromLeft ? (0.22 + Math.random() * 0.18) : (Math.PI - (0.22 + Math.random() * 0.18));
-        shootingStarsRef.current.push({ x: entryX, y: entryY, angle, length:120 + Math.random() * 90, speed:0.55 + Math.random() * 0.45, life:0.85 + Math.random() * 0.6, maxLife:0.85 + Math.random() * 0.6 });
-      }
-      if(shootingStarsContainerRef.current){
-        const stars=shootingStarsRef.current;
-        const nodes=shootingStarsContainerRef.current.children;
-        for(let i=stars.length-1;i>=0;i--){
-          const star=stars[i];
-          star.x += Math.cos(star.angle) * star.speed * dt;
-          star.y += Math.sin(star.angle) * star.speed * dt;
-          star.life -= dt;
-          if(star.life <= 0 || star.x < -0.2 || star.x > 1.2 || star.y > 1.2){
-            stars.splice(i,1);
-          }
-        }
-        while(nodes.length > stars.length){ shootingStarsContainerRef.current.removeChild(nodes[nodes.length-1]); }
-        while(nodes.length < stars.length){
-          const el=document.createElement("div");
-          el.className="sp-shooting-star";
-          shootingStarsContainerRef.current.appendChild(el);
-        }
-        for(let i=0;i<stars.length;i++){
-          const star=stars[i];
-          const el=nodes[i] as HTMLDivElement;
-          el.style.opacity = `${Math.max(0, Math.min(1, star.life / star.maxLife))}`;
-          el.style.width = `${star.length}px`;
-          el.style.transform = `translate(${star.x*100}%,${star.y*100}%) rotate(${star.angle}rad)`;
-        }
-      }
-    }
-
     if(compassDialRef.current){
-      const cameraDirection=new THREE.Vector3();
+      const cameraDirection=cameraDirRef.current;
       camera.getWorldDirection(cameraDirection);
       const heading=Math.atan2(cameraDirection.x,-cameraDirection.z);
       const current=compassHeadingRef.current;
@@ -1973,10 +2438,15 @@ export default function App() {
     }
 
     renderer.render(scene,camera);
-  },[firstPersonMode,settings.fov,settings.shadows,settings.viewDistance,settings.qualityPreset,settings.resolution,settings.antiAliasing]);
+  },[firstPersonMode,ownedItems]);
+
+  const updateGameRef=useRef(updateGame);
+  updateGameRef.current=updateGame;
+  const render3DRef=useRef(render3D);
+  render3DRef.current=render3D;
 
   // ── Input ─────────────────────────────────────────────────
-  const getRawRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
+  const getRawRayHit=useCallback((e:PointerEvent|ReactPointerEvent)=>{
     const sc=threeRef.current; if(!sc) return null;
     const{renderer,camera,raycaster,castPlane,waterMesh}=sc;
     const rect=renderer.domElement.getBoundingClientRect();
@@ -1998,7 +2468,7 @@ export default function App() {
     return null;
   },[firstPersonMode]);
 
-  const getRayHit=useCallback((e:PointerEvent|React.PointerEvent)=>{
+  const getRayHit=useCallback((e:PointerEvent|ReactPointerEvent)=>{
     const hit=getRawRayHit(e); if(!hit) return null;
     const clamped=clampToWater(hit.x,hit.z);
     hit.x=clamped.x;
@@ -2006,7 +2476,13 @@ export default function App() {
     return hit;
   },[getRawRayHit]);
 
-  const handlePointerDown=useCallback((e:React.PointerEvent)=>{
+  const handlePointerDown=useCallback((e:ReactPointerEvent)=>{
+    const target=e.target;
+    const clickedReelUI=target instanceof HTMLElement&&Boolean(target.closest(".sp-reel-wrap"));
+    const clickedGameControl=target instanceof HTMLElement&&Boolean(
+      target.closest("button,input,select,textarea,a,[role='button'],.sp-hud-box,.sp-sleep-overlay,.sp-overlay,.sp-journal"),
+    );
+    if(clickedGameControl&&!(gsRef.current.phase==="reeling"&&clickedReelUI)) return;
     rootRef.current?.focus();
     const isGameArea = containerRef.current?.contains(e.target as Node);
     if (isGameArea){
@@ -2040,7 +2516,6 @@ export default function App() {
     if(e.button!==0) return;
     initAudio();
     const gs=gsRef.current; gs.mouseDown=true;
-    const clickedReelUI=(e.target instanceof HTMLElement) && Boolean(e.target.closest(".sp-reel-wrap"));
     if(gs.phase==="reeling" && (containerRef.current?.contains(e.target as Node) || clickedReelUI)){
       const clickBoost=gs.currentCreature?.rarity==="legendary"?0.14:gs.currentCreature?.rarity==="rare"?0.12:0.10;
       gs.reelMeter=Math.min(1,gs.reelMeter+clickBoost);
@@ -2054,7 +2529,6 @@ export default function App() {
       gs.reelTarget=0.5;
       gs.reelTargetSize=0.22;
       setUiPhase("idle");
-      setBiteScreenPos(null);
       addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Cast canceled","#ff7070");
       audioRef.current?.playMiss();
       return;
@@ -2072,7 +2546,8 @@ export default function App() {
         if(sc.tentG){
           const tentHits=sc.raycaster.intersectObjects(sc.tentG.children, true);
           if(tentHits.length>0){
-            setShowSleepMenu(true);
+            if(isNearTent()) setShowSleepMenu(true);
+            else addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Walk closer to the tent","#f0d080");
             return;
           }
         }
@@ -2098,28 +2573,30 @@ export default function App() {
       } else {
         const dx=rawHit.x-(-7.2), dz=rawHit.z-3.0;
         if(Math.sqrt(dx*dx+dz*dz)<2.5){
-          setShowSleepMenu(true);
+          if(isNearTent()) setShowSleepMenu(true);
+          else addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Walk closer to the tent","#f0d080");
         } else if(isShoreArea(rawHit.x,rawHit.z,0.35) || isDockArea(rawHit.x,rawHit.z,0.35)){
           const clamped=clampToShore(rawHit.x,rawHit.z);
           charTargetRef.current.set(clamped.x,0.32,clamped.z);
           moveTargetActiveRef.current=true;
+        } else {
+          addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Click reachable shore to walk","#f0d080");
         }
       }
     }
     if(gs.phase==="bite"){
-      const lureBoost=ownedItems.has("lucky_lure")||ownedItems.has("ancient_rod");
-      const caught=pickCreature(lureBoost,ownedItems.has("ancient_rod"));
-      gs.phase="reeling"; gs.currentCreature=caught; gs.currentSizeCm=parseFloat((Math.random()*44+5).toFixed(1));
+      const caught=pickCreature(ownedItems.has("lucky_lure"),ownedItems.has("ancient_rod"));
+      gs.phase="reeling"; gs.currentCreature=caught; gs.currentSizeCm=rollCreatureSize(caught);
       // rarity difficulty: common=easy, rare=hard, legendary=brutal
       const netBonus=ownedItems.has("bigger_net")?0.05:0;
       const zoneSize=(caught.rarity==="legendary"?0.10:caught.rarity==="rare"?0.15:0.24)+netBonus+(settings.fishingAssist?0.08:0);
       gs.reelMeter=0.5; gs.reelTarget=0.22+Math.random()*0.56; gs.reelTargetSize=zoneSize; gs.reelHoldTime=0; gs.reelStallTime=0;
       reelMeterVisRef.current=0.5; reelTargetVisRef.current=gs.reelTarget;
-      audioRef.current?.playReel(); setUiPhase("reeling"); setBiteScreenPos(null);
+      audioRef.current?.playReel(); setUiPhase("reeling");
     }
-  },[initAudio,getRayHit,ownedItems,firstPersonMode,showTitleScreen,journalOpen,showStore,showSettings,uiPhase]);
+  },[initAudio,getRayHit,ownedItems,firstPersonMode,showTitleScreen,journalOpen,showStore,showSettings,uiPhase,addFloatText]);
 
-  const handlePointerMove=useCallback((e:React.PointerEvent)=>{
+  const handlePointerMove=useCallback((e:ReactPointerEvent)=>{
     const gs=gsRef.current;
     if(firstPersonMode && fpLookActiveRef.current && !fpPointerLockedRef.current){
       applyFpLookDelta(e.movementX,e.movementY);
@@ -2127,7 +2604,20 @@ export default function App() {
     if(gs.phase==="charging"){ const hit=getRayHit(e); if(hit){ castTarget.current.copy(hit); scaledCastTarget.current.copy(getScaledTarget()); } }
   },[firstPersonMode,applyFpLookDelta,getRayHit,getScaledTarget]);
 
-  const handlePointerUp=useCallback((e:React.PointerEvent)=>{
+  const releaseChargingCast=useCallback(()=>{
+    const gs=gsRef.current;
+    gs.mouseDown=false;
+    if(gs.phase!=="charging") return;
+    if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
+    scaledCastTarget.current.copy(getScaledTarget());
+    castOriginRef.current.copy(ROD_TIP);
+    gs.phase="casting";
+    gs.castAnimT=0;
+    audioRef.current?.playCast();
+    setUiPhase("casting");
+  },[getScaledTarget]);
+
+  const handlePointerUp=useCallback((e:ReactPointerEvent)=>{
     if(e.button===2 && firstPersonMode){
       fpRightDragActiveRef.current=false;
       fpLookActiveRef.current=fpPointerLockedRef.current;
@@ -2137,14 +2627,59 @@ export default function App() {
     if(!fpPointerLockedRef.current){
       fpLookActiveRef.current=false;
     }
-    const gs=gsRef.current; gs.mouseDown=false;
-    if(gs.phase==="charging"){
-      if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
-      scaledCastTarget.current.copy(getScaledTarget());
-      gs.phase="casting"; gs.castAnimT=0;
-      audioRef.current?.playCast(); setUiPhase("casting");
-    }
-  },[firstPersonMode,getScaledTarget]);
+    releaseChargingCast();
+  },[firstPersonMode,releaseChargingCast]);
+
+  const startFacingCast=useCallback(()=>{
+    const gs=gsRef.current;
+    if(gamePausedRef.current||gs.phase!=="idle") return;
+    initAudio();
+    gs.mouseDown=true;
+    const facing=charFacingYawRef.current;
+    castTarget.current.set(CHAR_POS.x+Math.sin(facing)*8,0,CHAR_POS.z+Math.cos(facing)*8);
+    scaledCastTarget.current.copy(castTarget.current);
+    gs.phase="charging";
+    gs.chargeLevel=0;
+    gs.chargeStartTime=gs.time;
+    setUiPhase("charging");
+  },[initAudio]);
+
+  const handleTouchPadDown=useCallback((e:ReactPointerEvent<HTMLDivElement>)=>{
+    if(e.pointerType==="mouse") return;
+    e.preventDefault();
+    e.stopPropagation();
+    touchPointerIdRef.current=e.pointerId;
+    touchOriginRef.current={x:e.clientX,y:e.clientY};
+    e.currentTarget.setPointerCapture(e.pointerId);
+  },[]);
+
+  const handleTouchPadMove=useCallback((e:ReactPointerEvent<HTMLDivElement>)=>{
+    if(touchPointerIdRef.current!==e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dx=e.clientX-touchOriginRef.current.x;
+    const dy=e.clientY-touchOriginRef.current.y;
+    const radius=42;
+    const length=Math.hypot(dx,dy);
+    const scale=length>radius?radius/length:1;
+    if(touchJoystickRef.current) touchJoystickRef.current.style.transform=`translate(${dx*scale}px,${dy*scale}px)`;
+    const threshold=12;
+    moveKeysRef.current={
+      forward:dy<-threshold,
+      back:dy>threshold,
+      left:dx<-threshold,
+      right:dx>threshold,
+    };
+  },[]);
+
+  const handleTouchPadUp=useCallback((e:ReactPointerEvent<HTMLDivElement>)=>{
+    if(touchPointerIdRef.current!==e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    touchPointerIdRef.current=null;
+    clearMovementInputs();
+    if(touchJoystickRef.current) touchJoystickRef.current.style.transform="translate(0,0)";
+  },[clearMovementInputs]);
 
   useEffect(()=>{
     const syncFirstPersonCursor=()=>{
@@ -2171,6 +2706,7 @@ export default function App() {
       if(gs.phase==="charging"){
         if(gs.chargeLevel<0.05){ gs.phase="idle"; gs.chargeLevel=0; setUiPhase("idle"); return; }
         scaledCastTarget.current.copy(getScaledTarget());
+        castOriginRef.current.copy(ROD_TIP);
         gs.phase="casting"; gs.castAnimT=0;
         audioRef.current?.playCast(); setUiPhase("casting");
       }
@@ -2195,6 +2731,7 @@ export default function App() {
     const onWindowKeyDown=(e:KeyboardEvent)=>{
       const gs=gsRef.current;
       if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement) return;
+      if(showTitleScreen) return;
 
       const key=e.key.toLowerCase();
       const code=e.code;
@@ -2208,8 +2745,11 @@ export default function App() {
       if(e.key==="b"||e.key==="B"){ setShowStore(open=>!open); return; }
       if(e.key==="Escape"){ 
         if(showSettings || showStore || showSleepMenu || journalOpen){
-          setShowSettings(false); setShowStore(false); setShowSleepMenu(false); setJournalOpen(false);
+          if(showSettings) closeSettings();
+          setShowStore(false); setShowSleepMenu(false); setJournalOpen(false);
           clearMovementInputs();
+        } else if(showTitleScreen) {
+          return;
         } else {
           initAudio(); setShowSettings(true);
         }
@@ -2218,7 +2758,7 @@ export default function App() {
       if(e.key==="h"||e.key==="H"){ setHudVisible(visible=>!visible); return; }
       if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fish-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
       if(e.key==="Shift"){ sprintRef.current=true; return; }
-      if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); initAudio(); gs.mouseDown=true; const centerTarget=new THREE.Vector3(0,0,-5); castTarget.current.copy(centerTarget); scaledCastTarget.current.copy(centerTarget); gs.phase="charging"; gs.chargeLevel=0; gs.chargeStartTime=gs.time; setUiPhase("charging"); return; }
+      if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); startFacingCast(); return; }
       const canMoveInput=gs.phase==="idle"||gs.phase==="charging"||gs.phase==="casting"||gs.phase==="fishing"||gs.phase==="bite";
       if(!canMoveInput) return;
       if(key==="w"||code==="KeyW") moveKeysRef.current.forward=true;
@@ -2230,7 +2770,7 @@ export default function App() {
       const key=e.key.toLowerCase();
       const code=e.code;
       if(e.key==="Shift"){ sprintRef.current=false; return; }
-      if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); const gs=gsRef.current; gs.mouseDown=false; if(gs.chargeLevel>=0.05){ scaledCastTarget.current.copy(getScaledTarget()); gs.phase="casting"; gs.castAnimT=0; audioRef.current?.playCast(); setUiPhase("casting"); } return; }
+      if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); releaseChargingCast(); return; }
       if(key==="w"||code==="KeyW") moveKeysRef.current.forward=false;
       if(key==="s"||code==="KeyS") moveKeysRef.current.back=false;
       if(key==="a"||code==="KeyA") moveKeysRef.current.left=false;
@@ -2243,7 +2783,7 @@ export default function App() {
       document.removeEventListener("keydown", onWindowKeyDown);
       document.removeEventListener("keyup", onWindowKeyUp);
     };
-  },[clearMovementInputs,initAudio,getScaledTarget,showSettings,showStore,showSleepMenu,journalOpen]);
+  },[clearMovementInputs,initAudio,getScaledTarget,releaseChargingCast,startFacingCast,closeSettings,showTitleScreen,showSettings,showStore,showSleepMenu,journalOpen]);
 
   // Exit pointer lock and restore the cursor when overlays or title UI are active
   useEffect(()=>{
@@ -2294,51 +2834,116 @@ export default function App() {
   // ── Setup & loop ──────────────────────────────────────────
   useEffect(()=>{
     if(typeof window==="undefined") return;
-    try{
-      const cached=window.localStorage.getItem(SAVE_KEY);
-      if(cached){
-        const parsed:SavedGame=JSON.parse(cached);
-        setPhotos(parsed.photos||[]);
-        setFishCoins(parsed.fishCoins||0);
-        setOwnedItems(new Set(parsed.ownedItems||[]));
-        if(parsed.settings){ setSettings(prev=>({...prev,...parsed.settings})); setFirstPersonMode(Boolean(parsed.settings.firstPerson)); }
-      }
-    } catch {}
+    let result;
+    try {
+      result=loadSavedGame(window.localStorage);
+    } catch(error) {
+      result={game:null,status:"unavailable" as const,message:error instanceof Error?error.message:"Browser storage is unavailable."};
+    }
+    if(result.game){
+      setPhotos(result.game.photos);
+      setFishCoins(result.game.fishCoins);
+      setOwnedItems(new Set(result.game.ownedItems));
+      setSettings(result.game.settings);
+      setFirstPersonMode(result.game.settings.firstPerson);
+    }
+    if(result.status==="invalid"||result.status==="unavailable"){
+      skipFirstInvalidAutosaveRef.current=true;
+    }
+    if(result.message) setSaveNotice(result.message);
     setHasLoadedSave(true);
   },[]);
 
   useEffect(()=>{
     if(!hasLoadedSave||!settings.autoSave) return;
-    saveGame();
-  },[hasLoadedSave,settings.autoSave,saveGame]);
+    const timer=window.setTimeout(()=>{
+      if(skipFirstInvalidAutosaveRef.current){
+        skipFirstInvalidAutosaveRef.current=false;
+        return;
+      }
+      saveGame();
+    },700);
+    return ()=>window.clearTimeout(timer);
+  },[hasLoadedSave,settings.autoSave,photos,fishCoins,ownedItems,settings,saveGame]);
 
   useEffect(()=>{
-    if(audioRef.current) audioRef.current.setVolumes({master:settings.master,music:settings.music,sfx:settings.sfx,ambience:settings.ambience});
+    if(audioRef.current) audioRef.current.setVolumes({master:settings.master,music:settings.music,sfx:settings.sfx,ambience:settings.ambience,muted:settings.muted});
     audioRef.current?.setWaterSounds(settings.waterSounds);
-  },[settings]);
+  },[settings.master,settings.music,settings.sfx,settings.ambience,settings.muted,settings.waterSounds]);
+
+  useEffect(()=>{
+    const journal=journalRef.current;
+    if(!journal) return;
+    if(journalOpen) journal.removeAttribute("inert");
+    else journal.setAttribute("inert","");
+  },[journalOpen]);
 
   useEffect(()=>{
     const container=containerRef.current; if(!container) return;
     const sc=buildScene(container);
     threeRef.current=sc;
-    const resize=()=>{ sc.renderer.setSize(window.innerWidth,window.innerHeight); sc.camera.aspect=window.innerWidth/window.innerHeight; sc.camera.updateProjectionMatrix(); };
+    const resize=()=>applyRendererSettings(sc,settingsRef.current);
+    resize();
     window.addEventListener("resize",resize);
+    const fixedStep=1/60;
+    let accumulator=0;
     const loop=(ts:number)=>{
-      if (typeof window !== "undefined") {
-        const win = window as any;
-        win.__filmNFinDebug = win.__filmNFinDebug || {};
-        win.__filmNFinDebug.loopCount = (win.__filmNFinDebug.loopCount || 0) + 1;
+      const elapsed=Math.max(0,(ts-lastTRef.current)/1000);
+      lastTRef.current=ts;
+      if(gamePausedRef.current||document.hidden){
+        accumulator=0;
+      } else {
+        accumulator+=elapsed;
+        while(accumulator>=fixedStep){
+          updateGameRef.current(fixedStep);
+          accumulator-=fixedStep;
+        }
       }
-      const dt=Math.min((ts-lastTRef.current)/1000,0.05); lastTRef.current=ts;
-      updateGame(dt); render3D(dt);
+      render3DRef.current(Math.min(elapsed,0.1));
       animRef.current=requestAnimationFrame(loop);
     };
+    lastTRef.current=performance.now();
     animRef.current=requestAnimationFrame(loop);
-    return ()=>{ cancelAnimationFrame(animRef.current); window.removeEventListener("resize",resize); sc.controls.dispose(); sc.renderer.dispose(); container.removeChild(sc.renderer.domElement); };
-  },[updateGame,render3D]);
+    return ()=>{
+      cancelAnimationFrame(animRef.current);
+      window.removeEventListener("resize",resize);
+      sc.controls.dispose();
+      const geometries=new Set<THREE.BufferGeometry>();
+      const materials=new Set<THREE.Material>();
+      const textures=new Set<THREE.Texture>();
+      sc.scene.traverse((object)=>{
+        if(!(object instanceof THREE.Mesh||object instanceof THREE.Line||object instanceof THREE.Points)) return;
+        if(!geometries.has(object.geometry)){
+          geometries.add(object.geometry);
+          object.geometry.dispose();
+        }
+        const objectMaterials=Array.isArray(object.material)?object.material:[object.material];
+        for(const material of objectMaterials){
+          if(materials.has(material)) continue;
+          materials.add(material);
+          for(const value of Object.values(material)){
+            if(value instanceof THREE.Texture&&!textures.has(value)){
+              textures.add(value);
+              value.dispose();
+            }
+          }
+          material.dispose();
+        }
+      });
+      sc.renderer.dispose();
+      if(container.contains(sc.renderer.domElement)) container.removeChild(sc.renderer.domElement);
+      if(threeRef.current===sc) threeRef.current=null;
+    };
+  },[]);
+
+  useEffect(()=>{
+    if(threeRef.current) applyRendererSettings(threeRef.current,settings);
+  },[settings.fov,settings.shadows,settings.fogRange,settings.qualityPreset,settings.resolution]);
+
+  useEffect(()=>()=>{ audioRef.current?.dispose(); audioRef.current=null; audioInited.current=false; },[]);
 
   // ── Journal helpers ────────────────────────────────────────
-  const handleJournalPhotoClick=(photoId:number, event?: ReactMouseEvent<HTMLDivElement>)=>{
+  const handleJournalPhotoClick=(photoId:number, event?: ReactMouseEvent<HTMLButtonElement>)=>{
     if(stickerMode && event){
       const bounds = event.currentTarget.getBoundingClientRect();
       const x = Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100));
@@ -2372,8 +2977,8 @@ export default function App() {
       {showTitleScreen&&(
         <div className="sp-title-overlay" style={{position:"absolute", inset:0, zIndex:60}}>
           <TitleScreenBridge
-            onStart={() => { setShowTitleScreen(false); initAudio(); }}
-            onOptions={() => { setShowTitleScreen(false); setSettingsTab("audio"); setShowSettings(true); }}
+            onStart={() => { returnToTitleAfterSettingsRef.current=false; setShowTitleScreen(false); initAudio(); }}
+            onOptions={() => { returnToTitleAfterSettingsRef.current=true; setShowTitleScreen(false); setSettingsTab("audio"); setShowSettings(true); }}
             onResetProgress={() => { setShowResetConfirm(true); }}
           />
         </div>
@@ -2391,32 +2996,47 @@ export default function App() {
             <div className="sp-confirm-message">This will permanently delete all your photos, coins, and settings. This cannot be undone.</div>
             <div className="sp-confirm-actions">
               <button className="sp-confirm-btn sp-confirm-btn-cancel" onClick={()=>setShowResetConfirm(false)}>Cancel</button>
-              <button className="sp-confirm-btn sp-confirm-btn-danger" onClick={()=>{ window.localStorage.removeItem(SAVE_KEY); window.location.reload(); }}>Reset</button>
+              <button className="sp-confirm-btn sp-confirm-btn-danger" onClick={()=>{
+                try {
+                  const storage=window.localStorage;
+                  storage.removeItem(SAVE_KEY);
+                  storage.removeItem(BACKUP_SAVE_KEY);
+                  LEGACY_SAVE_KEYS.forEach(key=>storage.removeItem(key));
+                  window.location.reload();
+                } catch(error) {
+                  setSaveNotice(`Could not reset progress: ${error instanceof Error?error.message:"browser storage is unavailable."}`);
+                }
+              }}>Reset</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Sky gradient (shows through transparent WebGL canvas) */}
-      <div ref={skyRef} className="sp-sky" />
-      <div ref={starsRef} className="sp-stars" />
-      <div ref={shootingStarsContainerRef} className="sp-shooting-stars" />
+      <div className="sp-sky" aria-hidden="true" />
       <div ref={containerRef} className="sp-3d" />
+      <div className={`sp-sleep-transition${sleepFade?" sp-sleep-transition-active":""}`} aria-hidden="true" />
 
       {/* Flash */}
-      <div className="sp-flash" style={{opacity:flashUI}} />
+      <div ref={flashRef} className="sp-flash" style={{opacity:0}} />
 
       {/* Float texts */}
-      {floatTextsUI.map((ft,i)=>(
-        <div key={i} className="sp-float-text" style={{left:ft.sx,top:ft.sy,color:ft.color,opacity:Math.min(1,(ft.life/ft.maxLife)*2.5)*ft.scale,transform:`translate(-50%,-50%) scale(${ft.scale})`}}>{ft.text}</div>
-      ))}
+      <div ref={floatTextLayerRef} className="sp-float-layer" />
 
       {/* Bite emote bubble */}
-      {biteScreenPos&&(
-        <div className="sp-bite-bubble" style={{left:biteScreenPos.x,top:biteScreenPos.y-55}}>
-          <span className="sp-bite-inner">!</span>
+      <div ref={biteBubbleRef} className="sp-bite-bubble" style={{display:"none"}}>
+        <span className="sp-bite-inner">!</span>
+      </div>
+      {uiPhase==="fishing"&&(
+        <div className="sp-bite-progress sp-hud-box" aria-live="polite">
+          <span>Waiting for a bite</span>
+          <span ref={biteCountdownRef}>...</span>
+          <div className="sp-bite-progress-track"><div ref={biteProgressRef} className="sp-bite-progress-fill" /></div>
         </div>
       )}
+      {uiPhase==="bite"&&(
+        <div className="sp-bite-alert sp-hud-box" role="alert">BITE! Tap or click the pond to reel</div>
+      )}
+      {saveNotice&&<div className="sp-save-notice" role="status">{saveNotice}</div>}
 
       {/* ── STORE ───────────────────────────────────────────── */}
       {showStore&&(
@@ -2455,11 +3075,11 @@ export default function App() {
 
       {/* ── SETTINGS MENU ─────────────────────────────────── */}
       {showSettings&&(
-        <div className="sp-sleep-overlay" onClick={()=>setShowSettings(false)} onPointerDown={e=>e.stopPropagation()}>
+        <div className="sp-sleep-overlay" onClick={closeSettings} onPointerDown={e=>e.stopPropagation()}>
           <div className="sp-settings-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
             <div className="sp-settings-header">
               <div className="sp-settings-title">☀ OPTIONS</div>
-              <button className="sp-settings-close" onClick={()=>setShowSettings(false)} aria-label="Close options">×</button>
+              <button className="sp-settings-close" onClick={closeSettings} aria-label="Close options">×</button>
             </div>
 
             <div className="sp-settings-tabs">
@@ -2493,17 +3113,27 @@ export default function App() {
                         <div className="sp-settings-form-hint">{row.hint}</div>
                       </div>
                       <div className="sp-settings-form-value">{Math.round(settings[row.key as keyof typeof settings] as number * 100)}%</div>
-                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings[row.key as keyof typeof settings] as number} onChange={e=>setSettings(s=>({...s,[row.key]:parseFloat(e.target.value)}))} />
+                      <input aria-label={`${row.label} volume`} className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings[row.key as keyof typeof settings] as number} onChange={e=>setSettings(s=>({...s,[row.key]:parseFloat(e.target.value)}))} />
                     </div>
                   ))}
 
                   <div className="sp-settings-card">
                     <div className="sp-settings-card-row">
                       <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Mute Audio</div>
+                        <div className="sp-settings-form-hint">silence all game audio</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.muted ? "sp-settings-toggle-btn-on" : ""}`} aria-label={settings.muted?"Unmute audio":"Mute audio"} aria-pressed={settings.muted} onClick={() => setSettings(s=>({...s,muted:!s.muted}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
                         <div className="sp-settings-form-label">Water Sounds</div>
                         <div className="sp-settings-form-hint">ripples, splashes, rain</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.waterSounds ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.waterSounds} onClick={() => setSettings(s=>({...s,waterSounds:!s.waterSounds}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.waterSounds ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Water sounds" aria-pressed={settings.waterSounds} onClick={() => setSettings(s=>({...s,waterSounds:!s.waterSounds}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2533,8 +3163,8 @@ export default function App() {
 
                   <div className="sp-settings-form-row compact">
                     <div className="sp-settings-form-label-wrap">
-                      <div className="sp-settings-form-label">Quality</div>
-                      <div className="sp-settings-form-hint">overall preset</div>
+                      <div className="sp-settings-form-label">Render Quality</div>
+                      <div className="sp-settings-form-hint">render resolution preset</div>
                     </div>
                     <div className="sp-settings-resolution-picker">
                       <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>‹</button>
@@ -2546,48 +3176,28 @@ export default function App() {
                   <div className="sp-settings-card">
                     <div className="sp-settings-card-row">
                       <div className="sp-settings-form-label-wrap">
-                        <div className="sp-settings-form-label">VSync</div>
-                        <div className="sp-settings-form-hint">eliminates screen tearing</div>
-                      </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.vSync ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.vSync} onClick={() => setSettings(s=>({...s,vSync:!s.vSync}))}>
-                        <span className="sp-settings-toggle-track" />
-                        <span className="sp-settings-toggle-knob" />
-                      </button>
-                    </div>
-                    <div className="sp-settings-card-row">
-                      <div className="sp-settings-form-label-wrap">
                         <div className="sp-settings-form-label">Shadows</div>
                         <div className="sp-settings-form-hint">dynamic shadow casting</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.shadows ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.shadows} onClick={() => setSettings(s=>({...s,shadows:!s.shadows}))}>
-                        <span className="sp-settings-toggle-track" />
-                        <span className="sp-settings-toggle-knob" />
-                      </button>
-                    </div>
-                    <div className="sp-settings-card-row">
-                      <div className="sp-settings-form-label-wrap">
-                        <div className="sp-settings-form-label">Anti-Aliasing</div>
-                        <div className="sp-settings-form-hint">smooth edges</div>
-                      </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.antiAliasing ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.antiAliasing} onClick={() => setSettings(s=>({...s,antiAliasing:!s.antiAliasing}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.shadows ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Shadows" aria-pressed={settings.shadows} onClick={() => setSettings(s=>({...s,shadows:!s.shadows}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
                     </div>
                     <div className="sp-settings-form-row">
                       <div className="sp-settings-form-label-wrap">
-                        <div className="sp-settings-form-label">View Distance</div>
-                        <div className="sp-settings-form-hint">how far the forest renders</div>
+                        <div className="sp-settings-form-label">Fog Range</div>
+                        <div className="sp-settings-form-hint">reduce atmospheric haze</div>
                       </div>
-                      <div className="sp-settings-form-value">{Math.round(settings.viewDistance*100)}%</div>
-                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.viewDistance} onChange={e=>setSettings(s=>({...s,viewDistance:parseFloat(e.target.value)}))} />
+                      <div className="sp-settings-form-value">{Math.round(settings.fogRange*100)}%</div>
+                      <input aria-label="Fog range" className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.fogRange} onChange={e=>setSettings(s=>({...s,fogRange:parseFloat(e.target.value)}))} />
                     </div>
                     <div className="sp-settings-form-row">
                       <div className="sp-settings-form-label-wrap">
                         <div className="sp-settings-form-label">FOV</div>
                       </div>
                       <div className="sp-settings-form-value">{Math.round(settings.fov)}</div>
-                      <input className="sp-settings-range" type="range" min="50" max="90" step="1" value={settings.fov} onChange={e=>setSettings(s=>({...s,fov:parseInt(e.target.value)}))} />
+                      <input aria-label="Field of view" className="sp-settings-range" type="range" min="50" max="90" step="1" value={settings.fov} onChange={e=>setSettings(s=>({...s,fov:parseInt(e.target.value)}))} />
                     </div>
                     <div className="sp-settings-form-row">
                       <div className="sp-settings-form-label-wrap">
@@ -2595,7 +3205,7 @@ export default function App() {
                         <div className="sp-settings-form-hint">resize the navigation dial</div>
                       </div>
                       <div className="sp-settings-form-value">{Math.round(settings.compassScale*100)}%</div>
-                      <input className="sp-settings-range" type="range" min="0.6" max="1.2" step="0.05" value={settings.compassScale} onChange={e=>setSettings(s=>({...s,compassScale:parseFloat(e.target.value)}))} />
+                      <input aria-label="Compass size" className="sp-settings-range" type="range" min="0.6" max="1.2" step="0.05" value={settings.compassScale} onChange={e=>setSettings(s=>({...s,compassScale:parseFloat(e.target.value)}))} />
                     </div>
                   </div>
                 </div>
@@ -2610,7 +3220,7 @@ export default function App() {
                         <div className="sp-settings-form-label">First Person</div>
                         <div className="sp-settings-form-hint">immersive first-person view</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${firstPersonMode ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={firstPersonMode} onClick={() => { setFirstPersonMode(v=>!v); setSettings(s=>({...s,firstPerson:!s.firstPerson})); }}>
+                      <button type="button" className={`sp-settings-toggle-btn ${firstPersonMode ? "sp-settings-toggle-btn-on" : ""}`} aria-label="First-person view" aria-pressed={firstPersonMode} onClick={() => { setFirstPersonMode(v=>!v); setSettings(s=>({...s,firstPerson:!s.firstPerson})); }}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2620,7 +3230,7 @@ export default function App() {
                         <div className="sp-settings-form-label">Invert Y-Axis</div>
                         <div className="sp-settings-form-hint">flip vertical camera controls</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.invertLook ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.invertLook} onClick={() => setSettings(s=>({...s,invertLook:!s.invertLook}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.invertLook ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Invert Y-axis" aria-pressed={settings.invertLook} onClick={() => setSettings(s=>({...s,invertLook:!s.invertLook}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2630,7 +3240,7 @@ export default function App() {
                         <div className="sp-settings-form-label">Camera Sensitivity</div>
                       </div>
                       <div className="sp-settings-form-value">{Math.round(settings.cameraSensitivity*100)}%</div>
-                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.cameraSensitivity} onChange={e=>setSettings(s=>({...s,cameraSensitivity:parseFloat(e.target.value)}))} />
+                      <input aria-label="Camera sensitivity" className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.cameraSensitivity} onChange={e=>setSettings(s=>({...s,cameraSensitivity:parseFloat(e.target.value)}))} />
                     </div>
                   </div>
 
@@ -2641,7 +3251,7 @@ export default function App() {
                         <div className="sp-settings-form-label">Fishing Assist</div>
                         <div className="sp-settings-form-hint">easier bite timing window</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.fishingAssist ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.fishingAssist} onClick={() => setSettings(s=>({...s,fishingAssist:!s.fishingAssist}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.fishingAssist ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Fishing assist" aria-pressed={settings.fishingAssist} onClick={() => setSettings(s=>({...s,fishingAssist:!s.fishingAssist}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2651,7 +3261,17 @@ export default function App() {
                         <div className="sp-settings-form-label">Bobber Indicator</div>
                         <div className="sp-settings-form-hint">highlight bobber when fish bites</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.bobberIndicator ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.bobberIndicator} onClick={() => setSettings(s=>({...s,bobberIndicator:!s.bobberIndicator}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.bobberIndicator ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Bobber indicator" aria-pressed={settings.bobberIndicator} onClick={() => setSettings(s=>({...s,bobberIndicator:!s.bobberIndicator}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Hold to Reel</div>
+                        <div className="sp-settings-form-hint">hold LMB while reeling to guide the marker</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.holdToReel ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Hold to reel" aria-pressed={settings.holdToReel} onClick={() => setSettings(s=>({...s,holdToReel:!s.holdToReel}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2661,7 +3281,7 @@ export default function App() {
                         <div className="sp-settings-form-label">Default Cast Strength</div>
                       </div>
                       <div className="sp-settings-form-value">{Math.round(settings.defaultCastStrength*100)}%</div>
-                      <input className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.defaultCastStrength} onChange={e=>setSettings(s=>({...s,defaultCastStrength:parseFloat(e.target.value)}))} />
+                      <input aria-label="Default cast strength" className="sp-settings-range" type="range" min="0" max="1" step="0.01" value={settings.defaultCastStrength} onChange={e=>setSettings(s=>({...s,defaultCastStrength:parseFloat(e.target.value)}))} />
                     </div>
                   </div>
 
@@ -2671,7 +3291,7 @@ export default function App() {
                       <div className="sp-settings-form-label-wrap">
                         <div className="sp-settings-form-label">Auto-Save</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.autoSave ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.autoSave} onClick={() => setSettings(s=>({...s,autoSave:!s.autoSave}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.autoSave ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Auto-save" aria-pressed={settings.autoSave} onClick={() => setSettings(s=>({...s,autoSave:!s.autoSave}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2680,7 +3300,7 @@ export default function App() {
                       <div className="sp-settings-form-label-wrap">
                         <div className="sp-settings-form-label">Tutorial Hints</div>
                       </div>
-                      <button type="button" className={`sp-settings-toggle-btn ${settings.tutorialHints ? "sp-settings-toggle-btn-on" : ""}`} aria-pressed={settings.tutorialHints} onClick={() => setSettings(s=>({...s,tutorialHints:!s.tutorialHints}))}>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.tutorialHints ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Tutorial hints" aria-pressed={settings.tutorialHints} onClick={() => setSettings(s=>({...s,tutorialHints:!s.tutorialHints}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -2701,7 +3321,7 @@ export default function App() {
                       ["Sprint","Shift"],
                       ["Journal","J"],
                       ["Shop","B"],
-                      ["Pause","Esc"],
+                      ["Pause / Options","Esc"],
                       ["Screenshot","F2"],
                       ["Toggle HUD","H"],
                     ].map(([label, value]) => (
@@ -2718,7 +3338,7 @@ export default function App() {
                 <div className="sp-settings-page sp-settings-more-page">
                   <div className="sp-settings-section-title">GAME</div>
                   <div className="sp-settings-more-actions">
-                    <button className="sp-settings-action-btn" onClick={()=>{ saveGame(); setShowSettings(false); }}>
+                    <button className="sp-settings-action-btn" onClick={()=>{ saveGame(); closeSettings(); }}>
                       <span className="sp-settings-action-icon">↓</span>
                       <span className="sp-settings-action-copy">
                         <strong>Save</strong>
@@ -2726,24 +3346,24 @@ export default function App() {
                       </span>
                     </button>
                     <button className="sp-settings-action-btn" onClick={()=>{
-                      const spot=findNearbySafeSpot(CHAR_POS.x,CHAR_POS.z);
-                      CHAR_POS.x=spot.x;
-                      CHAR_POS.z=spot.z;
-                      CHAR_POS.y=getTerrainHeight(spot.x,spot.z)-0.22;
+                      const dock={x:0,z:1.7};
+                      CHAR_POS.x=dock.x;
+                      CHAR_POS.z=dock.z;
+                      CHAR_POS.y=getTerrainHeight(dock.x,dock.z)-CHAR_FOOT_HEIGHT;
                       moveVelRef.current.set(0,0,0);
                       moveTargetActiveRef.current=false;
-                      charLerpRef.current.set(spot.x, CHAR_POS.y, spot.z);
+                      charLerpRef.current.set(dock.x, CHAR_POS.y, dock.z);
                       charTargetRef.current.copy(charLerpRef.current);
-                      addFloatText(spot.x,CHAR_POS.y+3,spot.z,"Unstuck!","#86fff1");
-                      setShowSettings(false);
+                      addFloatText(dock.x,CHAR_POS.y+3,dock.z,"Unstuck — back at the dock!","#86fff1");
+                      closeSettings();
                     }}>
                       <span className="sp-settings-action-icon">↺</span>
                       <span className="sp-settings-action-copy">
                         <strong>Unstuck</strong>
-                        <small>Move you to the nearest safe spot</small>
+                        <small>Return to the dock</small>
                       </span>
                     </button>
-                    <button className="sp-settings-action-btn sp-settings-action-danger" onClick={()=>{ setShowSettings(false); setShowTitleScreen(true); }}>
+                    <button className="sp-settings-action-btn sp-settings-action-danger" onClick={returnToTitle}>
                       <span className="sp-settings-action-icon">⌂</span>
                       <span className="sp-settings-action-copy">
                         <strong>Return to Main Menu</strong>
@@ -2764,15 +3384,16 @@ export default function App() {
         <div className="sp-sleep-overlay" onClick={()=>setShowSleepMenu(false)} onPointerDown={e=>e.stopPropagation()}>
           <div className="sp-sleep-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
             <div className="sp-sleep-title">REST AT TENT</div>
-            <div className="sp-sleep-subtitle">Skip to time of day...</div>
+            <div className="sp-sleep-subtitle">Sleep through the night or choose a moment...</div>
             {([
-              {label:"🌙 MIDNIGHT",icon:"🌙",t:0.0},
+              {label:"🌙 NIGHT",icon:"🌙",t:0.0},
               {label:"🌅 DAWN",icon:"🌅",t:0.25},
               {label:"☀️ MORNING",icon:"☀️",t:0.38},
               {label:"🌤 NOON",icon:"🌤",t:0.50},
-              {label:"🌇 DUSK",icon:"🌇",t:0.75},
+              {label:"🌇 GOLDEN HOUR",icon:"🌇",t:0.65},
+              {label:"🌆 DUSK",icon:"🌆",t:0.75},
             ] as {label:string;icon:string;t:number}[]).map(opt=>(
-              <button key={opt.label} className="sp-sleep-btn" onClick={()=>{ dayTimeRef.current=opt.t-(gsRef.current.time/1200)%1; if(dayTimeRef.current<0) dayTimeRef.current+=1; setShowSleepMenu(false); }}>{opt.label}</button>
+              <button key={opt.label} className="sp-sleep-btn" onClick={()=>sleepToTime(opt.t)}>{opt.label}</button>
             ))}
             <button className="sp-sleep-close" onClick={()=>setShowSleepMenu(false)}>CANCEL</button>
           </div>
@@ -2784,7 +3405,7 @@ export default function App() {
         <div className="sp-charge-wrap sp-hud-box">
           <div className="sp-charge-label">CAST POWER</div>
           <div className="sp-charge-bar">
-            <div className="sp-charge-fill" style={{width:`${chargeUI*100}%`,background:chargeUI<0.45?"#508030":chargeUI<0.8?"#e09030":"#c83818"}} />
+            <div ref={chargeFillRef} className="sp-charge-fill" style={{width:`${settings.defaultCastStrength*100}%`,background:settings.defaultCastStrength<0.45?"#508030":settings.defaultCastStrength<0.8?"#e09030":"#c83818"}} />
             <div className="sp-charge-shine" />
           </div>
           <div className="sp-charge-hint">release to cast</div>
@@ -2796,13 +3417,13 @@ export default function App() {
         <div className="sp-reel-wrap sp-hud-box">
           <div className="sp-reel-label">KEEP IN THE ZONE</div>
           <div className="sp-reel-bar">
-            <div className="sp-reel-zone" style={{left:`${(reelUI.visTarget-reelUI.targetSize*0.5)*100}%`,width:`${reelUI.targetSize*100}%`}} />
-            <div className="sp-reel-ind" style={{left:`calc(${(reelUI.visMeter)*100}% - 8px)`}} />
+            <div ref={reelTargetRef} className="sp-reel-zone" style={{left:"39%",width:"22%"}} />
+            <div ref={reelMeterFillRef} className="sp-reel-ind" style={{left:"calc(50% - 8px)"}} />
           </div>
           <div className="sp-hold-bar">
-            <div className="sp-hold-fill" style={{width:`${reelUI.holdPct*100}%`}} />
+            <div ref={reelHoldFillRef} className="sp-hold-fill" style={{width:"0%"}} />
           </div>
-          <div className="sp-reel-hint">Cursor drifts left; click to jump it right</div>
+          <div className="sp-reel-hint">{settings.holdToReel?"Click or hold LMB to reel":"Click to jump the marker right"}</div>
         </div>
       )}
 
@@ -2836,7 +3457,7 @@ export default function App() {
       )}
 
       {/* ── JOURNAL ─────────────────────────────────────────── */}
-      <div className={`sp-journal ${journalOpen?"sp-journal-open":""}`}>
+      <div ref={journalRef} className={`sp-journal ${journalOpen?"sp-journal-open":""}`} aria-hidden={!journalOpen}>
         <div className="sp-journal-header">
           <div className="sp-jh-title">Film 'n Fish</div>
           <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches &nbsp;·&nbsp; 🪙 {fishCoins} coins</div>
@@ -2854,11 +3475,11 @@ export default function App() {
               <div className="sp-page-title" style={{marginTop:18}}>Photos</div>
               <div className="sp-loose-grid">
                 {photos.map(ph=>(
-                  <div key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} onClick={e=>handleJournalPhotoClick(ph.id,e)}>
+                  <button type="button" key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} aria-label={`${ph.creature.name}, ${RL[ph.creature.rarity]}, ${ph.sizeCm} centimeters`} onClick={e=>handleJournalPhotoClick(ph.id,e)}>
                     <img src={ph.photoUrl} alt={ph.creature.name} className="sp-loose-img"/>
-                    <div className="sp-ph-name" style={{color:RC[ph.creature.rarity]}}>{ph.creature.name}</div>
+                    <div className="sp-ph-name" style={{color:RC[ph.creature.rarity]}}>{ph.creature.name} · {RL[ph.creature.rarity]}</div>
                     {ph.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
-                  </div>
+                  </button>
                 ))}
               </div>
             </>}
@@ -2872,13 +3493,18 @@ export default function App() {
               {Array.from({length:6},(_,i)=>{
                 const sp=photos.find(p=>p.slot===i);
                 return (
-                  <div key={i} className={`sp-slot ${sp?"sp-slot-full":""}${selectedPhoto!==null&&!sp?" sp-slot-target":""}`} onClick={()=>handleSlotClick(i)}>
-                    {sp?<div className="sp-slot-ph" onClick={e=>{e.stopPropagation();handleJournalPhotoClick(sp.id);}}>
+                  <button type="button" key={i} className={`sp-slot ${sp?"sp-slot-full":""}${selectedPhoto!==null&&!sp?" sp-slot-target":""}`} aria-label={sp?`Album slot ${i+1}: ${sp.creature.name}, ${RL[sp.creature.rarity]}`:`Album slot ${i+1}${selectedPhoto!==null?", place selected photo here":""}`} onClick={e=>{
+                    if(stickerMode&&sp) handleJournalPhotoClick(sp.id,e);
+                    else if(selectedPhoto!==null) handleSlotClick(i);
+                    else if(sp) handleJournalPhotoClick(sp.id,e);
+                    else handleSlotClick(i);
+                  }}>
+                    {sp?<div className="sp-slot-ph">
                       <img src={sp.photoUrl} alt="" style={{width:"100%",display:"block",borderRadius:"2px"}}/>
-                      <div className="sp-slot-name" style={{color:RC[sp.creature.rarity]}}>{sp.creature.name}</div>
+                      <div className="sp-slot-name" style={{color:RC[sp.creature.rarity]}}>{sp.creature.name} · {RL[sp.creature.rarity]}</div>
                       {sp.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
                     </div>:<div className="sp-slot-empty">{selectedPhoto!==null?"↓ place here":`Slot ${i+1}`}</div>}
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -2896,6 +3522,26 @@ export default function App() {
 
       {!showTitleScreen&&(
         <>
+          <div className="sp-touch-controls" aria-label="Touch controls">
+            <div
+              className="sp-touch-joystick"
+              aria-label="Move"
+              onPointerDown={handleTouchPadDown}
+              onPointerMove={handleTouchPadMove}
+              onPointerUp={handleTouchPadUp}
+              onPointerCancel={handleTouchPadUp}
+            >
+              <div ref={touchJoystickRef} className="sp-touch-joystick-knob" />
+            </div>
+            <button
+              type="button"
+              className="sp-touch-cast"
+              onPointerDown={e=>{e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);startFacingCast();}}
+              onPointerUp={e=>{e.preventDefault();e.stopPropagation();releaseChargingCast();}}
+              onPointerCancel={e=>{e.preventDefault();e.stopPropagation();releaseChargingCast();}}
+            >CAST</button>
+          </div>
+
           {/* Journal toggle */}
           <button className={`sp-jbtn ${journalOpen?"sp-jbtn-open":""}`} onClick={()=>{setJournalOpen(j=>!j);audioRef.current?.playPageTurn();initAudio();}} title="Field Journal">
             <span>📖</span>
@@ -2953,7 +3599,22 @@ export default function App() {
         *{ box-sizing:border-box; }
         .sp-root{ position:relative; width:100vw; height:100vh; overflow:hidden; background:#0a0604; user-select:none; font-family:'VT323',monospace; }
         .sp-hud-hidden .sp-jbtn,.sp-hud-hidden .sp-settings-toggle,.sp-hud-hidden .sp-coin-hud,.sp-hud-hidden .sp-compass,.sp-hud-hidden .sp-counter,.sp-hud-hidden .sp-hint,.sp-hud-hidden .sp-watermark{ display:none; }
-        .sp-sky{ position:absolute; inset:-20%; z-index:0; background:linear-gradient(to bottom,#050814 0%,#040912 35%,#060d1e 70%,#080f22 100%); transform-origin:center center; will-change:transform,background-position; }
+        .sp-sky{ position:absolute; inset:-20%; z-index:0; overflow:hidden; background:linear-gradient(to bottom,#050814 0%,#040912 35%,#060d1e 70%,#080f22 100%); transform-origin:center center; will-change:transform,background-position; }
+        .sp-cloud-layer{ position:absolute; inset:0; pointer-events:none; transition:opacity 0.8s ease; }
+        .sp-cloud{ position:absolute; height:7vw; min-height:34px; max-height:88px; opacity:0.48; background:linear-gradient(180deg,rgba(245,239,226,0.52),rgba(138,170,195,0.12)); clip-path:polygon(0 57%,12% 46%,22% 48%,30% 24%,42% 38%,53% 8%,66% 38%,77% 29%,88% 48%,100% 52%,94% 70%,8% 75%); animation:cloudDrift 100s linear infinite alternate; }
+        .sp-cloud-one{ width:25vw; left:10%; top:16%; }
+        .sp-cloud-two{ width:19vw; left:54%; top:25%; transform:scale(0.76); animation-duration:130s; animation-direction:alternate-reverse; }
+        .sp-cloud-three{ width:15vw; left:77%; top:11%; transform:scale(0.62); animation-duration:115s; }
+        @keyframes cloudDrift{ from{margin-left:-1.8vw} to{margin-left:2.2vw} }
+        .sp-distant-bird{ position:absolute; width:18px; height:9px; background:rgba(35,48,65,0.52); clip-path:polygon(0 46%,37% 54%,50% 12%,63% 54%,100% 46%,65% 72%,50% 49%,35% 72%); animation:birdGlide 24s ease-in-out infinite alternate; }
+        .sp-bird-one{ left:36%; top:31%; }
+        .sp-bird-two{ left:43%; top:27%; transform:scale(0.68); animation-delay:-8s; }
+        @keyframes birdGlide{ from{translate:-12px 2px} to{translate:20px -5px} }
+        .sp-sun-disc,.sp-moon-disc{ position:absolute; z-index:2; left:50%; top:35%; width:clamp(42px,6vw,86px); aspect-ratio:1; border-radius:50%; transform:translate(-50%,-50%); pointer-events:none; transition:left 1.2s ease,top 1.2s ease,opacity 1.4s ease; }
+        .sp-sun-disc{ background:radial-gradient(circle at 35% 30%,#fff8da 0%,#ffd99a 42%,#f49a73 100%); box-shadow:0 0 22px rgba(255,199,143,0.22); }
+        .sp-moon-disc{ width:clamp(30px,4vw,58px); background:radial-gradient(circle at 35% 30%,#f5fbff 0%,#bcd9e9 72%,#829fb9 100%); box-shadow:0 0 16px rgba(188,220,255,0.2); }
+        .sp-sleep-transition{ position:absolute; inset:0; z-index:99; pointer-events:none; background:#050916; opacity:0; transition:opacity 0.28s ease; }
+        .sp-sleep-transition-active{ opacity:1; transition-duration:0.28s; }
 
         /* ── Stars ──────────────────────────────────────────── */
         .sp-stars{
@@ -3002,6 +3663,7 @@ export default function App() {
         .sp-bite-bubble{ position:absolute; transform:translateX(-50%); z-index:42; pointer-events:none; display:flex; align-items:center; justify-content:center; animation:exclaimPop 0.42s steps(2,end) infinite alternate; filter:drop-shadow(2px 3px 0 rgba(26,12,4,0.85)); }
         .sp-bite-inner{ color:#f4c75f; font-family:'Press Start 2P',monospace; font-size:34px; line-height:1; text-shadow:2px 2px 0 #8a4b12; }
         @keyframes exclaimPop{ from{transform:translateX(-50%) translateY(2px) scale(0.94)} to{transform:translateX(-50%) translateY(-3px) scale(1.06)} }
+        .sp-bite-alert{ position:absolute; top:38%; left:50%; transform:translateX(-50%); z-index:35; padding:12px 18px; color:#f4c75f; font:10px 'Press Start 2P',monospace; text-align:center; pointer-events:none; animation:exclaimPop 0.42s steps(2,end) infinite alternate; }
 
         /* ══ Shared HUD panel ══════════════════════════════════ */
         .sp-hud-box{
@@ -3172,7 +3834,7 @@ export default function App() {
         .sp-compass::after{ content:""; position:absolute; inset:9px; border:1px solid rgba(232,160,48,0.38); border-radius:50%; pointer-events:none; }
         .sp-compass-pointer{ position:absolute; z-index:3; top:7px; left:50%; width:0; height:0; transform:translateX(-50%); border-left:6px solid transparent; border-right:6px solid transparent; border-top:11px solid #e8a030; filter:drop-shadow(1px 1px 0 #5a2800); }
         .sp-compass-dial{ position:absolute; inset:0; transform-origin:center; transition:transform 0.12s linear; }
-        .sp-compass-cardinal{ position:absolute; z-index:2; font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; text-shadow:1px 1px 0 #1a0c04; }
+        .sp-compass-cardinal{ position:absolute; z-index:2; font-family:'Press Start 2P',monospace; font-size:12px; color:#f0e0c0; text-shadow:1px 1px 0 #1a0c04; }
         .sp-compass-n{ top:14px; left:50%; transform:translateX(-50%); color:#f0d080; }
         .sp-compass-e{ top:50%; right:12px; transform:translateY(-50%); }
         .sp-compass-s{ bottom:13px; left:50%; transform:translateX(-50%); }
@@ -3274,6 +3936,41 @@ export default function App() {
         .sp-sleep-btn:hover{ background:#3a1c08; border-color:#e8a030; color:#ffe8b0; }
         .sp-sleep-close{ margin-top:4px; padding:8px 18px; background:transparent; border:2px solid #6a3810; border-radius:4px; font-family:'Press Start 2P',monospace; font-size:8px; color:#a07050; cursor:pointer; }
         .sp-sleep-close:hover{ border-color:#c87828; color:#f0e0c0; }
+        .sp-float-layer{ position:absolute; inset:0; z-index:40; pointer-events:none; overflow:hidden; }
+        .sp-bite-progress{ position:absolute; top:76px; left:50%; transform:translateX(-50%); z-index:45; display:flex; align-items:center; gap:10px; min-width:230px; padding:8px 12px; color:#f0e0c0; font:16px 'VT323',monospace; }
+        .sp-bite-progress-track{ position:absolute; left:0; right:0; bottom:0; height:3px; background:#1a0c04; }
+        .sp-bite-progress-fill{ width:100%; height:100%; background:#72a44d; transform:scaleX(0); transform-origin:left; }
+        .sp-save-notice{ position:fixed; bottom:14px; left:50%; transform:translateX(-50%); z-index:100; max-width:calc(100vw - 24px); padding:8px 12px; border:2px solid #6a3810; border-radius:4px; background:#1a0c04; color:#f0d080; font:16px 'VT323',monospace; text-align:center; }
+        .sp-loose-ph,.sp-slot{ color:inherit; font:inherit; text-align:inherit; }
+        .sp-loose-ph{ appearance:none; }
+        .sp-slot{ padding:0; }
+        .sp-loose-ph:focus-visible,.sp-slot:focus-visible,.sp-sticker-btn:focus-visible{ outline:3px solid #f0d080; outline-offset:2px; }
+        .sp-touch-controls{ display:none; }
+        @media (max-width:760px){
+          .sp-touch-controls{ position:fixed; inset:auto 16px 16px; z-index:45; display:flex; align-items:flex-end; justify-content:space-between; pointer-events:none; }
+          .sp-touch-joystick{ display:flex; align-items:center; justify-content:center; width:96px; height:96px; border:2px solid rgba(232,160,48,0.65); border-radius:50%; background:rgba(26,12,4,0.58); touch-action:none; pointer-events:auto; }
+          .sp-touch-joystick-knob{ width:42px; height:42px; border:2px solid #e8a030; border-radius:50%; background:rgba(106,56,16,0.88); transition:transform 0.04s linear; }
+          .sp-touch-cast{ width:72px; height:72px; border:3px solid #e8a030; border-radius:50%; background:rgba(42,22,8,0.92); color:#f0e0c0; font:9px 'Press Start 2P',monospace; touch-action:none; pointer-events:auto; }
+          .sp-hint{ bottom:116px; max-width:calc(100vw - 20px); font-size:14px; white-space:normal; text-align:center; }
+          .sp-reel-wrap{ bottom:120px; width:calc(100vw - 24px); min-width:0; padding:14px 12px; }
+          .sp-settings-panel{ width:calc(100vw - 20px); min-width:0; max-height:90dvh; padding:14px 12px; }
+          .sp-settings-tabs{ grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+          .sp-settings-tab{ padding:7px 4px; font-size:7px; }
+          .sp-settings-tab-icon{ display:none; }
+          .sp-store-panel{ width:calc(100vw - 24px); min-width:0; padding:18px 14px; }
+          .sp-store-item{ gap:8px; padding:8px; }
+          .sp-store-name{ font-size:7px; }
+          .sp-store-desc{ font-size:14px; }
+          .sp-journal{ left:calc(-1 * (100vw - 12px)); width:calc(100vw - 12px); }
+          .sp-journal-open{ left:0; }
+          .sp-settings-toggle-journal-open{ left:calc(100vw - 56px); }
+          .sp-vf{ width:min(248px,60vw); height:auto; aspect-ratio:1; }
+          .sp-vf-camera-body{ max-width:calc(100vw - 20px); }
+          .sp-sleep-panel{ min-width:0; width:calc(100vw - 28px); padding:22px 18px; }
+        }
+        @media (prefers-reduced-motion:reduce){
+          *,*::before,*::after{ animation-duration:0.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:0.01ms !important; }
+        }
       `}</style>
     </div>
   );

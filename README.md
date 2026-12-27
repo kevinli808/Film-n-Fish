@@ -4,6 +4,32 @@ Film 'n Fish is a low-poly fishing and field-journal game built with React, Vite
 
 ## Patch Notes
 
+### v1.1.0 — 2026-12-26
+
+#### Added
+- The pond now changes with the time of day. Dawn, morning, noon, golden hour, dusk, and night all look different.
+- Mist over the pond at dawn, fireflies at night, and pollen drifting around in the morning.
+- Ripples in the water when the bobber lands, when a fish bites, and when a fish splashes.
+- Touch controls, so the game is playable on mobile.
+- MORE GRASS.
+
+#### Changed
+- The game now starts in the morning instead of the middle of the night.
+- The camera follows the character, and zooming in no longer clips into the forest.
+- Fish sizes now depend on the species.
+- The Cozy Blanket actually does something now.
+- Settings that did nothing were removed. The ones that are left actually work.
+
+#### Fixed
+- Holding to reel now works.
+- Clicking the HUD no longer cancels your cast.
+- Closing Options on the title screen no longer starts the game.
+- The game no longer keeps running behind the title screen.
+- Unstuck now works from the edge of the map.
+- The tent sleep menu only opens when you are actually near the tent.
+- F2 screenshots are no longer blank.
+- Saves are backed up and validated, so a damaged save no longer wipes your journal.
+
 ### v1.0.2 — 2026-08-02
 Remove node_modules
 

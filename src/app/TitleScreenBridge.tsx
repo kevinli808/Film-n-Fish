@@ -1,9 +1,7 @@
 import { useEffect, useRef } from "react";
 import TitleScreenApp from "./TitleScreenApp";
 
-// This bridge is the glue between the fancy title screen UI and the main game.
-// It listens for clicks on the title-screen buttons and forwards those actions
-// to the host app so the player can start, open options, or reset progress.
+// Routes the title screen's explicitly tagged actions to the host game.
 export default function TitleScreenBridge({ onStart, onOptions, onResetProgress }: { onStart: () => void; onOptions: () => void; onResetProgress: () => void }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
 
@@ -11,27 +9,9 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
     const root = hostRef.current;
     if (!root) return;
 
-    // The title screen is rendered by a separate component tree, so this bridge
-    // needs to discover the relevant buttons from the live DOM after render.
-    const findButtonByText = (label: string) => Array.from(root.querySelectorAll("button")).find((el) => {
-      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return text.toUpperCase().includes(label);
-    }) as HTMLButtonElement | null;
-
-    const playButton = (root.querySelector('[data-title-action="play"]') as HTMLButtonElement | null) ?? findButtonByText("PLAY");
-    const resetButton = (root.querySelector('[data-title-action="quit"]') as HTMLButtonElement | null) ?? findButtonByText("QUIT");
-    const optionsButton = (root.querySelector('[data-title-action="options"]') as HTMLButtonElement | null) ?? findButtonByText("OPTIONS");
-
-    // Hide the version stamp that is displayed by the title-screen UI so it
-    // does not clash with the in-game overlay styling.
-    const versionNode = Array.from(root.querySelectorAll("div")).find((el) => {
-      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return el.children.length === 0 && (text.includes("EARLY ACCESS") || text.includes("v0.1.0"));
-    }) as HTMLDivElement | null;
-
-    if (versionNode) {
-      versionNode.style.display = "none";
-    }
+    const playButton = root.querySelector<HTMLButtonElement>('[data-title-action="play"]');
+    const resetButton = root.querySelector<HTMLButtonElement>('[data-title-action="quit"]');
+    const optionsButton = root.querySelector<HTMLButtonElement>('[data-title-action="options"]');
 
     if (!playButton && !optionsButton && !resetButton) return;
 
@@ -46,8 +26,6 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
 
     let resetHandler: ((event: MouseEvent) => void) | null = null;
     if (resetButton) {
-      // Mark the reset button so the bridge can style it as a special action.
-      resetButton.classList.add("sp-title-reset-button");
       resetHandler = (event: MouseEvent) => {
         event.preventDefault();
         event.stopPropagation();
@@ -146,38 +124,6 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
           letter-spacing: 0.12em !important;
           border-width: 2px !important;
         }
-        .sp-title-screen-bridge [data-title-action] {
-          position: relative !important;
-          color: transparent !important;
-          font-size: 0 !important;
-          line-height: 0 !important;
-          display: flex !important;
-          align-items: center !important;
-          justify-content: center !important;
-        }
-        .sp-title-screen-bridge [data-title-action]::before {
-          display: block;
-          position: absolute;
-          inset: 0;
-          padding-top: 0.68rem;
-          margin: 0;
-          font-family: 'Press Start 2P', monospace;
-          font-size: 0.54rem;
-          line-height: 1;
-          text-align: center;
-        }
-        .sp-title-screen-bridge [data-title-action="play"]::before { content: '▶  PLAY'; color:#f0a030; }
-        .sp-title-screen-bridge [data-title-action="options"]::before { content: '⚙  OPTIONS'; color:#70c050; }
-        .sp-title-screen-bridge [data-title-action="quit"]::before { content: '↻  RESET PROGRESS'; color:#c06050; }
-        .sp-title-screen-bridge .sp-title-reset-button {
-          color: transparent !important;
-          position: relative !important;
-          font-size: 0 !important;
-          line-height: 0 !important;
-        }
-        .sp-title-screen-bridge .sp-title-reset-button::after {
-          display: none;
-        }
         .sp-title-screen-bridge h1 {
           font-size: clamp(2.65rem, 6vw, 4.8rem) !important;
           letter-spacing: 0.08em !important;
@@ -188,23 +134,14 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
           font-size: 1.12rem !important;
           letter-spacing: 0.18em !important;
         }
-        .sp-title-version-tag {
-          position: fixed !important;
-          left: 50% !important;
-          bottom: 1.15rem !important;
-          transform: translateX(-50%) !important;
-          z-index: 100 !important;
-          font-family: 'VT323', monospace !important;
-          font-size: 0.82rem !important;
-          letter-spacing: 0.12em !important;
-          color: #a08060 !important;
-          text-shadow: 0 0 6px rgba(201, 124, 0, 0.25) !important;
-          white-space: nowrap !important;
-          pointer-events: none !important;
+        @media (prefers-reduced-motion: reduce) {
+          .sp-title-screen-bridge *, .sp-title-screen-bridge *::before, .sp-title-screen-bridge *::after {
+            animation: none !important;
+            transition: none !important;
+          }
         }
       `}</style>
       <TitleScreenApp onResetProgress={onResetProgress} />
-      <div className="sp-title-version-tag">v0.1.0 · EARLY ACCESS</div>
     </div>
   );
 }

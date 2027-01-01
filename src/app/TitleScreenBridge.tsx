@@ -117,10 +117,10 @@ export default function TitleScreenBridge({ onStart, onOptions, onResetProgress 
           margin-top: 0.1rem !important;
         }
         .sp-title-screen-bridge .flex.flex-col.gap-3.w-full.max-w-xs > button {
-          min-height: 38px !important;
+          min-height: 44px !important;
           padding-top: 0.4rem !important;
           padding-bottom: 0.4rem !important;
-          font-size: 0.54rem !important;
+          font-size: 0.72rem !important;
           letter-spacing: 0.12em !important;
           border-width: 2px !important;
         }

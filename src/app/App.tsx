@@ -2,13 +2,25 @@ import { useEffect, useRef, useState, useCallback, type MouseEvent as ReactMouse
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import TitleScreenBridge from "./TitleScreenBridge";
+import DuelOverlay from "./duels/DuelOverlay";
+import FishPortrait, { captureFishPhoto, FishPrint } from "./FishPortrait";
+import { CREATURES, fishValue, pickCreature, pickSummitCreature, rollCreatureSize } from "./species";
+import { canClimbAt, clampExtraWater, completeFavor, EMPTY_TRAIL, expeditionHeight, extraLakeAt, featherCapacity, findWalkPath, HOME, MAP_BOUNDS, nearLake, shellCount, SUMMIT_LAKE, trailStickers, uphillGrade, VISITORS, zoneAt, type Lake, type Point, type Visitor } from "./exploration";
+import { buildLeafGlider, buildTrailScenery } from "./trailScenery";
+import TrailDialogue from "./TrailDialogue";
+import { chooseGame } from "./duels/pool";
+import { ADVANTAGES, BAIT, buySupplies, duelRecordFor, settleDuel, spendAdvantage, type Duel, type Outcome } from "./duels/rules";
 import {
+  ADVANTAGE_IDS,
+  ALBUM_SLOT_COUNT,
   BACKUP_SAVE_KEY,
   DEFAULT_SETTINGS,
+  EMPTY_DUELS,
   LEGACY_SAVE_KEYS,
   SAVE_KEY,
   loadSavedGame,
   writeSavedGame,
+  type AdvantageId,
   type Creature,
   type GameSettings,
   type JournalPhoto,
@@ -20,7 +32,7 @@ import {
 // TYPES
 // ══════════════════════════════════════════════════════════════
 
-type Phase = "idle"|"charging"|"casting"|"fishing"|"bite"|"reeling"|"caught"|"snapping"|"developing";
+type Phase = "idle"|"charging"|"casting"|"fishing"|"bite"|"challenge"|"caught"|"snapping"|"developing";
 
 interface P3 { x:number; y:number; z:number; vx:number; vy:number; vz:number; life:number; maxLife:number; r:number; g:number; b:number; sz:number; type:string; trailPhase?:number; trailCurv?:number; trailTargetX?:number; trailTargetZ?:number; }
 interface FT { wx:number; wy:number; wz:number; vy:number; text:string; color:string; life:number; maxLife:number; scale:number; sx:number; sy:number; element:HTMLDivElement|null }
@@ -28,7 +40,6 @@ interface GS {
   phase:Phase; time:number;
   chargeLevel:number; chargeStartTime:number; castAnimT:number; bobberLanded:boolean;
   biteTimer:number; biteDelay:number; biteWindow:number;
-  reelMeter:number; reelTarget:number; reelTargetSize:number; reelHoldTime:number; reelStallTime:number;
   currentCreature:Creature|null; currentSizeCm:number; creatureT:number;
   flashAlpha:number; shakeAmt:number; snapTriggered:boolean;
   particles:P3[]; floatTexts:FT[];
@@ -40,45 +51,15 @@ interface GS {
 // CATALOG
 // ══════════════════════════════════════════════════════════════
 
-const CREATURES:Creature[] = [
-  { id:"soggy_frog",    name:"Soggy Frog",    rarity:"common",    flavor:"Found tangled in pondweed. Seems unbothered.",               weight:0.30 },
-  { id:"sunset_guppy",  name:"Sunset Guppy",  rarity:"common",    flavor:"Scales shimmer like a tiny setting sun.",                   weight:0.28 },
-  { id:"derpy_axolotl", name:"Derpy Axolotl", rarity:"rare",      flavor:"Perpetually surprised. Perpetually adorable.",              weight:0.18 },
-  { id:"mossy_turtle",  name:"Mossy Turtle",  rarity:"rare",      flavor:"An entire ecosystem on its back. Respectable.",             weight:0.14 },
-  { id:"cosmic_koi",    name:"Cosmic Koi",    rarity:"legendary", flavor:"Swims between the stars. Or maybe just the lily pads.",      weight:0.06 },
-  { id:"glitchy_duck",  name:"Glitchy Duck",  rarity:"legendary", flavor:"ERROR: CUTE DETECTED. RENDERING ANYWAY.",                  weight:0.04 },
-];
 const RC:Record<Rarity,string> = { common:"#7ec88a", rare:"#5ab4e0", legendary:"#c880f0" };
 const RL:Record<Rarity,string> = { common:"Common", rare:"★ Rare", legendary:"✦ LEGENDARY" };
-function pickCreature(rareboost=false,legendBoost=false):Creature {
-  const pool=CREATURES.map(c=>({...c,weight:c.weight*(
-    c.rarity==="legendary"?(legendBoost?3:rareboost?1.5:1):
-    c.rarity==="rare"?(rareboost?2:1):1
-  )}));
-  const total=pool.reduce((s,c)=>s+c.weight,0);
-  let r=Math.random()*total;
-  for(const c of pool){ r-=c.weight; if(r<=0) return c; }
-  return CREATURES[0];
-}
-const SPECIES_SIZE_RANGE:Record<string,[number,number]>={
-  soggy_frog:[5,16],
-  sunset_guppy:[4,13],
-  derpy_axolotl:[14,32],
-  mossy_turtle:[18,46],
-  cosmic_koi:[28,68],
-  glitchy_duck:[22,52],
-};
-function rollCreatureSize(creature:Creature):number {
-  const [min,max]=SPECIES_SIZE_RANGE[creature.id]??[5,49];
-  return Number((min+Math.random()*(max-min)).toFixed(1));
-}
+const RARITY_ORDER = ["common","rare","legendary"] as const;
 
 // ══════════════════════════════════════════════════════════════
 // STORE
 // ══════════════════════════════════════════════════════════════
 
 interface ShopItem { id:string; name:string; desc:string; icon:string; cost:number; owned?:boolean; }
-const FISH_VALUE:Record<Rarity,number>={common:5,rare:20,legendary:75};
 const SHOP_ITEMS:ShopItem[]=[
   {id:"lucky_lure",   name:"Lucky Lure",   icon:"🎣", cost:15,  desc:"Increases rare fish odds."},
   {id:"comfy_chair",  name:"Comfy Chair",  icon:"🪑", cost:30,  desc:"Bite window lasts 50% longer."},
@@ -87,6 +68,9 @@ const SHOP_ITEMS:ShopItem[]=[
   {id:"ancient_rod",  name:"Ancient Rod",  icon:"⚱️", cost:100, desc:"Legendary fish appear more often."},
   {id:"cozy_blanket", name:"Cozy Blanket", icon:"🧣", cost:20,  desc:"Fish bite 20% sooner while you stay cozy."},
 ];
+const itemName = (id:string) => SHOP_ITEMS.find(item=>item.id===id)?.name ?? id;
+const rollBiteDelay = (blanket:boolean,baited:boolean) =>
+  (5+Math.random()*25)*(blanket?0.8:1)*(baited?BAIT.waitMultiplier:1);
 
 // ══════════════════════════════════════════════════════════════
 // AUDIO ENGINE
@@ -105,6 +89,7 @@ function mkAudio() {
   const cx=()=>{
     if(!actx){
       actx=new (window.AudioContext||(window as any).webkitAudioContext)();
+      if(actx.state==="suspended") void actx.resume();
       masterGain=actx.createGain(); sfxGain=actx.createGain(); ambienceGain=actx.createGain(); musicGain=actx.createGain();
       masterGain.connect(actx.destination); sfxGain.connect(masterGain); ambienceGain.connect(masterGain); musicGain.connect(masterGain);
       setVolumes(volumes);
@@ -168,97 +153,29 @@ function mkAudio() {
     playSuccess:()=>{ [440,550,660].forEach((f,i)=>O(f,"triangle",0.24,0.13,undefined,i*0.1)); },
     playLegendary:()=>{ [523,659,784,1047].forEach((f,i)=>O(f,"sine",0.32,0.15,undefined,i*0.12)); },
     playMiss:()=>{ O(200,"square",0.16,0.07,100); },
+    playDuel:(cue:"vs"|"win"|"lose"|"steal"|"impact", rarity:Rarity="common")=>{
+      if(disposed||volumes.muted||!volumes.master||!volumes.sfx) return;
+      if(cue==="vs"){
+        const root=rarity==="legendary"?261.63:rarity==="rare"?293.66:329.63;
+        [1,1.5,2].forEach((ratio,i)=>O(root*ratio,i===0?"square":"triangle",.2,.105,undefined,i*.075));
+      } else if(cue==="win"){
+        [392,493.88,587.33,783.99].forEach((f,i)=>O(f,"triangle",.3,.13,undefined,i*.075));
+        if(waterSounds) N(.15,1700,.65,.055);
+      } else if(cue==="lose"){
+        [329.63,261.63,196].forEach((f,i)=>O(f,"triangle",.2,.11,f*.82,i*.1));
+        if(waterSounds) N(.18,950,.7,.07,"bandpass",.16);
+      } else if(cue==="steal"){
+        O(392,"square",.105,.07,196,.32);
+        O(784,"sine",.16,.12,1100,.41);
+      } else {
+        O(125,"triangle",.15,.18,43);
+        N(.075,950,.85,.11);
+      }
+    },
     playSticker:()=>{ O(660,"sine",0.08,0.1); },
     setWaterSounds:(enabled:boolean)=>{ waterSounds=enabled; },
   };
 }
-
-// ══════════════════════════════════════════════════════════════
-// CREATURE 2D DRAW FNS (viewfinder canvas only)
-// ══════════════════════════════════════════════════════════════
-
-type DrawFn=(ctx:CanvasRenderingContext2D,x:number,y:number,t:number)=>void;
-
-function drawPoly(ctx:CanvasRenderingContext2D, points:Array<[number,number]>, fill:string, stroke?:string) {
-  ctx.beginPath();
-  points.forEach(([px,py],i)=>{ if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); });
-  ctx.closePath();
-  ctx.fillStyle=fill;
-  ctx.fill();
-  if(stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=2; ctx.stroke(); }
-}
-
-function drawLowPolyEye(ctx:CanvasRenderingContext2D,x:number,y:number,size:number){
-  ctx.fillStyle="#ffffff"; ctx.beginPath(); ctx.arc(x,y,size,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle="#1f2430"; ctx.beginPath(); ctx.arc(x+size*0.28,y-size*0.12,size*0.45,0,Math.PI*2); ctx.fill();
-}
-
-const drawSoggyFrog:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*1.5)*3; ctx.save(); ctx.translate(x,y+b);
-  drawPoly(ctx,[[-34,-4],[-20,-24],[-2,-28],[24,-20],[34,-2],[28,16],[10,24],[-6,24],[-22,18],[-32,6]],"#4f9b5c","#24482f");
-  drawPoly(ctx,[[-12,-8],[-2,-18],[10,-10],[10,6],[-2,10],[-12,2]],"#6bc97a","#24482f");
-  drawPoly(ctx,[[-24,0],[-16,-8],[-8,-4],[-12,8],[-22,10]],"#4b7a4a");
-  drawPoly(ctx,[[14,-4],[24,-12],[32,0],[28,10],[18,10]],"#4b7a4a");
-  drawLowPolyEye(ctx,-12,-4,6); drawLowPolyEye(ctx,12,-4,6);
-  drawPoly(ctx,[[-18,14],[-8,24],[0,20],[-8,10]],"#3f6b45");
-  drawPoly(ctx,[[8,14],[18,24],[26,20],[18,10]],"#3f6b45");
-  ctx.fillStyle="#f4d36e"; ctx.beginPath(); ctx.moveTo(0,2); ctx.lineTo(18,18); ctx.lineTo(6,20); ctx.closePath(); ctx.fill();
-  ctx.restore();
-};
-const drawSunsetGuppy:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*2.2)*4,w=Math.sin(t*3.4)*0.16; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
-  drawPoly(ctx,[[-38,-4],[-30,-20],[-4,-24],[24,-12],[34,0],[24,12],[-4,24],[-30,20],[-38,4]],"#ff8c4b","#8f3f1f");
-  drawPoly(ctx,[[-24,-8],[-12,-18],[8,-12],[18,-2],[8,10],[-12,16],[-24,8]],"#ffd36b","#8f3f1f");
-  drawPoly(ctx,[[-20,0],[-12,-8],[-4,0],[-12,8]],"#ff6f3e");
-  drawPoly(ctx,[[10,-18],[22,-8],[30,-18]],"#ffb66b");
-  drawLowPolyEye(ctx,18,-3,5);
-  drawPoly(ctx,[[18,10],[28,18],[22,4]],"#ff7d4a");
-  ctx.restore();
-};
-const drawDerpyAxolotl:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*1.2)*4; ctx.save(); ctx.translate(x,y+b);
-  drawPoly(ctx,[[-34,-4],[-24,-20],[-8,-24],[12,-16],[28,-4],[24,10],[10,20],[-8,20],[-24,12]],"#ff7aa7","#b64b6a");
-  drawPoly(ctx,[[-16,-6],[-6,-14],[8,-8],[10,4],[-2,10],[-14,6]],"#ffb4cb","#b64b6a");
-  drawPoly(ctx,[[-28,4],[-40,12],[-36,-2],[-24,-6]],"#ff5b90");
-  drawPoly(ctx,[[10,10],[20,18],[18,2]],"#ff87aa");
-  drawLowPolyEye(ctx,-8,-2,5); drawLowPolyEye(ctx,12,-2,5);
-  drawPoly(ctx,[[-2,12],[8,24],[10,12]],"#ff5b90");
-  drawPoly(ctx,[[-4,-16],[-14,-28],[-20,-18]],"#ff5b90");
-  drawPoly(ctx,[[-2,-16],[8,-28],[12,-18]],"#ff5b90");
-  ctx.restore();
-};
-const drawMossyTurtle:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*0.8)*2; ctx.save(); ctx.translate(x,y+b);
-  drawPoly(ctx,[[-36,-8],[-24,-26],[-2,-28],[22,-22],[34,-6],[30,12],[14,24],[-4,26],[-24,14]],"#4e7f49","#2f4a2f");
-  drawPoly(ctx,[[-20,-10],[-12,-20],[-2,-14],[2,-2],[-10,0]],"#6aaa55");
-  drawPoly(ctx,[[6,-12],[18,-18],[20,-2],[10,2]],"#6aaa55");
-  drawPoly(ctx,[[-14,6],[-8,18],[2,12],[-4,2]],"#6aaa55");
-  drawPoly(ctx,[[8,8],[18,16],[18,4]],"#6aaa55");
-  drawLowPolyEye(ctx,14,-5,5); drawLowPolyEye(ctx,26,-5,5);
-  drawPoly(ctx,[[18,-4],[30,-8],[30,2]],"#5a9052");
-  ctx.restore();
-};
-const drawCosmicKoi:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*1.8)*5,w=Math.sin(t*2.8)*0.12; ctx.save(); ctx.translate(x,y+b); ctx.rotate(w);
-  drawPoly(ctx,[[-38,-6],[-28,-22],[-2,-24],[24,-12],[34,0],[24,12],[-2,24],[-28,22],[-38,6]],"#7f5fe2","#4a2d8f");
-  drawPoly(ctx,[[-22,-8],[-10,-16],[6,-12],[16,-2],[6,10],[-10,16],[-22,8]],"#c6a8ff","#4a2d8f");
-  drawPoly(ctx,[[-28,0],[-40,8],[-38,-8]],"#9b7aff");
-  drawPoly(ctx,[[10,-16],[24,-8],[30,-16]],"#f3c6ff");
-  drawLowPolyEye(ctx,20,-2,5);
-  drawPoly(ctx,[[12,10],[22,18],[20,4]],"#9b7aff");
-  ctx.restore();
-};
-const drawGlitchyDuck:DrawFn=(ctx,x,y,t)=>{
-  const b=Math.sin(t*2.1)*3; ctx.save(); ctx.translate(x,y+b);
-  drawPoly(ctx,[[-28,0],[-20,-18],[-2,-24],[20,-18],[34,-8],[30,8],[18,20],[2,24],[-20,20],[-30,8]],"#f2d35b","#a46a12");
-  drawPoly(ctx,[[14,-12],[32,-10],[24,0]],"#f8b24f");
-  drawPoly(ctx,[[24,-10],[40,-6],[32,2]],"#f2d35b");
-  drawLowPolyEye(ctx,8,-6,5); drawLowPolyEye(ctx,22,-6,5);
-  drawPoly(ctx,[[-8,4],[-20,12],[-16,-2]],"#f0b93d");
-  ctx.fillStyle="#4c4f6b"; ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(16,8); ctx.lineTo(0,14); ctx.closePath(); ctx.fill();
-  ctx.restore();
-};
-const DRAW_FNS:Record<string,DrawFn>={soggy_frog:drawSoggyFrog,sunset_guppy:drawSunsetGuppy,derpy_axolotl:drawDerpyAxolotl,mossy_turtle:drawMossyTurtle,cosmic_koi:drawCosmicKoi,glitchy_duck:drawGlitchyDuck};
 
 // ══════════════════════════════════════════════════════════════
 // DAY / NIGHT CYCLE
@@ -275,25 +192,25 @@ interface DayKF {
   sunC:RGB3;sunI:number;sx:number;sy:number;sz:number;
   fogC:RGB3;fogD:number;waterC:RGB3;starOp:number;exposure:number;foam:number;caustics:number;glint:number;
   mist:number;rays:number;fireflies:number;lantern:number;pollen:number;leafGlow:number;clouds:number;
-  sunDisc:number;sunScreenX:number;sunScreenY:number;moonDisc:number;moonScreenX:number;moonScreenY:number;
+  sunDisc:number;moonDisc:number;
   moonX:number;moonY:number;moonZ:number;
   shadowRadius:number;
 }
 
 const DAY_KF:DayKF[]=[
-  {t:0.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.72,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.46,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:24,moonScreenY:24,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
-  {t:0.250,sTop:[42,47,92],sUp:[111,101,145],sMid:[224,145,139],sBot:[255,194,156],ambC:[246,163,139],ambI:0.78,hemiSky:[157,163,207],hemiGround:[94,73,73],hemiI:0.53,sunC:[255,173,128],sunI:1.7,sx:-16,sy:7,sz:-8,fogC:[231,169,158],fogD:0.016,waterC:[184,166,141],starOp:0.22,exposure:1.05,foam:0.68,caustics:0.16,glint:0.46,mist:1,rays:0.6,fireflies:0.12,lantern:0.72,pollen:0.08,leafGlow:0.36,clouds:0.24,sunDisc:0.95,sunScreenX:20,sunScreenY:69,moonDisc:0.28,moonScreenX:81,moonScreenY:26,moonX:-18,moonY:5,moonZ:-12,shadowRadius:2.6},
-  {t:0.380,sTop:[39,103,177],sUp:[91,162,213],sMid:[165,207,225],sBot:[203,220,207],ambC:[207,236,211],ambI:0.84,hemiSky:[151,204,231],hemiGround:[88,119,72],hemiI:0.64,sunC:[255,232,190],sunI:1.9,sx:-10,sy:17,sz:-8,fogC:[139,185,185],fogD:0.009,waterC:[77,154,164],starOp:0,exposure:1.1,foam:0.5,caustics:0.36,glint:0.52,mist:0.08,rays:0.32,fireflies:0,lantern:0.1,pollen:1,leafGlow:0.92,clouds:0.52,sunDisc:1,sunScreenX:38,sunScreenY:35,moonDisc:0,moonScreenX:78,moonScreenY:23,moonX:-14,moonY:-5,moonZ:-15,shadowRadius:1.2},
-  {t:0.500,sTop:[38,109,199],sUp:[101,176,228],sMid:[175,217,236],sBot:[203,226,216],ambC:[230,246,231],ambI:0.92,hemiSky:[176,218,242],hemiGround:[101,130,81],hemiI:0.72,sunC:[255,250,228],sunI:2.2,sx:5,sy:27,sz:-8,fogC:[163,205,212],fogD:0.006,waterC:[72,151,190],starOp:0,exposure:1.08,foam:0.58,caustics:0.65,glint:0.82,mist:0,rays:0.12,fireflies:0,lantern:0.08,pollen:0.3,leafGlow:0.54,clouds:0.42,sunDisc:1,sunScreenX:52,sunScreenY:16,moonDisc:0,moonScreenX:80,moonScreenY:22,moonX:6,moonY:-18,moonZ:-10,shadowRadius:0.8},
-  {t:0.650,sTop:[51,68,117],sUp:[142,132,160],sMid:[232,164,122],sBot:[255,197,132],ambC:[255,188,142],ambI:0.77,hemiSky:[218,170,137],hemiGround:[101,84,67],hemiI:0.59,sunC:[255,184,112],sunI:1.9,sx:16,sy:12,sz:6,fogC:[207,150,122],fogD:0.012,waterC:[151,106,81],starOp:0,exposure:1.06,foam:0.48,caustics:0.32,glint:0.62,mist:0.22,rays:0.46,fireflies:0.18,lantern:0.38,pollen:0.55,leafGlow:0.67,clouds:0.45,sunDisc:1,sunScreenX:71,sunScreenY:42,moonDisc:0,moonScreenX:18,moonScreenY:24,moonX:18,moonY:-6,moonZ:3,shadowRadius:2.8},
-  {t:0.750,sTop:[30,36,89],sUp:[101,77,136],sMid:[215,118,121],sBot:[247,148,105],ambC:[235,145,159],ambI:0.61,hemiSky:[130,115,176],hemiGround:[72,63,83],hemiI:0.47,sunC:[255,144,116],sunI:1.15,sx:20,sy:6,sz:8,fogC:[116,83,132],fogD:0.014,waterC:[64,91,129],starOp:0.2,exposure:0.98,foam:0.4,caustics:0.2,glint:0.48,mist:0.48,rays:0.12,fireflies:0.62,lantern:0.82,pollen:0.18,leafGlow:0.12,clouds:0.22,sunDisc:0.88,sunScreenX:87,sunScreenY:70,moonDisc:0.32,moonScreenX:17,moonScreenY:26,moonX:16,moonY:5,moonZ:8,shadowRadius:2.2},
-  {t:0.875,sTop:[8,16,40],sUp:[14,30,64],sMid:[29,51,84],sBot:[49,68,92],ambC:[81,111,162],ambI:0.73,hemiSky:[55,82,141],hemiGround:[39,48,56],hemiI:0.46,sunC:[161,190,255],sunI:0.2,sx:-8,sy:15,sz:-5,fogC:[25,41,69],fogD:0.010,waterC:[20,51,78],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.28,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:73,moonScreenY:23,moonX:8,moonY:5,moonZ:12,shadowRadius:1.8},
-  {t:1.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.72,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.46,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,sunScreenX:75,sunScreenY:52,moonDisc:1,moonScreenX:24,moonScreenY:24,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
+  {t:0.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.9,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.56,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,moonDisc:1,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
+  {t:0.250,sTop:[42,47,92],sUp:[111,101,145],sMid:[224,145,139],sBot:[255,194,156],ambC:[246,163,139],ambI:0.78,hemiSky:[157,163,207],hemiGround:[94,73,73],hemiI:0.53,sunC:[255,173,128],sunI:1.7,sx:-16,sy:7,sz:-8,fogC:[231,169,158],fogD:0.016,waterC:[184,166,141],starOp:0.22,exposure:1.05,foam:0.68,caustics:0.16,glint:0.46,mist:1,rays:0.6,fireflies:0.12,lantern:0.72,pollen:0.08,leafGlow:0.36,clouds:0.24,sunDisc:0.95,moonDisc:0.28,moonX:-18,moonY:5,moonZ:-12,shadowRadius:2.6},
+  {t:0.380,sTop:[39,103,177],sUp:[91,162,213],sMid:[165,207,225],sBot:[203,220,207],ambC:[207,236,211],ambI:0.84,hemiSky:[151,204,231],hemiGround:[88,119,72],hemiI:0.64,sunC:[255,232,190],sunI:1.9,sx:-10,sy:17,sz:-8,fogC:[139,185,185],fogD:0.009,waterC:[77,154,164],starOp:0,exposure:1.1,foam:0.5,caustics:0.36,glint:0.52,mist:0.08,rays:0.32,fireflies:0,lantern:0.1,pollen:1,leafGlow:0.92,clouds:0.52,sunDisc:1,moonDisc:0,moonX:-14,moonY:-5,moonZ:-15,shadowRadius:1.2},
+  {t:0.500,sTop:[38,109,199],sUp:[101,176,228],sMid:[175,217,236],sBot:[203,226,216],ambC:[230,246,231],ambI:0.92,hemiSky:[176,218,242],hemiGround:[101,130,81],hemiI:0.72,sunC:[255,250,228],sunI:2.2,sx:5,sy:27,sz:-8,fogC:[163,205,212],fogD:0.006,waterC:[72,151,190],starOp:0,exposure:1.08,foam:0.58,caustics:0.65,glint:0.82,mist:0,rays:0.12,fireflies:0,lantern:0.08,pollen:0.3,leafGlow:0.54,clouds:0.42,sunDisc:1,moonDisc:0,moonX:6,moonY:-18,moonZ:-10,shadowRadius:0.8},
+  {t:0.650,sTop:[51,68,117],sUp:[142,132,160],sMid:[232,164,122],sBot:[255,197,132],ambC:[255,188,142],ambI:0.77,hemiSky:[218,170,137],hemiGround:[101,84,67],hemiI:0.59,sunC:[255,184,112],sunI:1.9,sx:16,sy:12,sz:6,fogC:[207,150,122],fogD:0.012,waterC:[113,139,145],starOp:0,exposure:1.06,foam:0.48,caustics:0.32,glint:0.62,mist:0.22,rays:0.46,fireflies:0.18,lantern:0.38,pollen:0.55,leafGlow:0.67,clouds:0.45,sunDisc:1,moonDisc:0,moonX:18,moonY:-6,moonZ:3,shadowRadius:2.8},
+  {t:0.750,sTop:[30,36,89],sUp:[101,77,136],sMid:[205,136,135],sBot:[243,168,122],ambC:[235,145,159],ambI:0.61,hemiSky:[130,115,176],hemiGround:[72,63,83],hemiI:0.47,sunC:[255,144,116],sunI:1.15,sx:20,sy:6,sz:8,fogC:[116,83,132],fogD:0.014,waterC:[64,91,129],starOp:0.2,exposure:0.98,foam:0.4,caustics:0.2,glint:0.48,mist:0.48,rays:0.12,fireflies:0.62,lantern:0.82,pollen:0.18,leafGlow:0.12,clouds:0.22,sunDisc:0.88,moonDisc:0.32,moonX:16,moonY:5,moonZ:8,shadowRadius:2.2},
+  {t:0.875,sTop:[8,16,40],sUp:[14,30,64],sMid:[29,51,84],sBot:[49,68,92],ambC:[81,111,162],ambI:0.9,hemiSky:[55,82,141],hemiGround:[39,48,56],hemiI:0.56,sunC:[161,190,255],sunI:0.2,sx:-8,sy:15,sz:-5,fogC:[25,41,69],fogD:0.010,waterC:[20,51,78],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.28,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,moonDisc:1,moonX:8,moonY:5,moonZ:12,shadowRadius:1.8},
+  {t:1.000,sTop:[8,17,42],sUp:[13,29,63],sMid:[27,48,81],sBot:[48,68,92],ambC:[80,111,163],ambI:0.9,hemiSky:[53,81,139],hemiGround:[38,48,55],hemiI:0.56,sunC:[162,190,255],sunI:0.22,sx:-10,sy:13,sz:-4,fogC:[26,42,70],fogD:0.010,waterC:[22,54,82],starOp:1,exposure:0.98,foam:0.34,caustics:0.06,glint:0.38,mist:0.25,rays:0,fireflies:1,lantern:1,pollen:0,leafGlow:0,clouds:0.05,sunDisc:0,moonDisc:1,moonX:-12,moonY:5,moonZ:8,shadowRadius:1.8},
 ];
 const WATER_RIM_HIGHLIGHT=new THREE.Color(0xc3f1de);
 const CLOUD_NEUTRAL=new THREE.Color(0xffffff);
 
-function getDayState(t:number){
+export function getDayState(t:number){
   let lo=DAY_KF[0],hi=DAY_KF[DAY_KF.length-1];
   for(let i=0;i<DAY_KF.length-1;i++){if(t>=DAY_KF[i].t&&t<=DAY_KF[i+1].t){lo=DAY_KF[i];hi=DAY_KF[i+1];break;}}
   const linear=(hi.t===lo.t)?0:Math.max(0,Math.min(1,(t-lo.t)/(hi.t-lo.t)));
@@ -332,13 +249,12 @@ const POND_SHAPE_POINTS:[number,number][] = [
 ];
 const POND_MIN_X = -8, POND_MAX_X = 7, POND_MIN_Z = -12, POND_MAX_Z = 0;
 const SHORE_BOUNDS={minX:-8.2,maxX:7.6,minZ:-10.8,maxZ:5.4};
-const MAP_BOUNDS={minX:-30,maxX:30,minZ:-36,maxZ:12};
 const FISH_LINE_MAX_DISTANCE=28.0; // long enough to walk far from the pond before the line snaps
 function isDockArea(x:number,z:number,pad=0){
   return x>=-1.45-pad && x<=1.45+pad && z>=-1.75-pad && z<=2.85+pad;
 }
 function isNearTent():boolean {
-  return Math.hypot(CHAR_POS.x+7.2,CHAR_POS.z-3.0)<=3.5;
+  return Math.hypot(CHAR_POS.x+7.2,CHAR_POS.z-3.0)<=4.2;
 }
 function pointInPolygon(x:number,z:number,poly:[number,number][]) {
   const ptX=x;
@@ -425,7 +341,7 @@ function getTerrainHeight(x:number,z:number){
   } else {
     y=base;
   }
-  return y;
+  return expeditionHeight(x,z,y);
 }
 const CHAR_FOOT_HEIGHT=0.48;
 const CHAR_POS   = new THREE.Vector3(-2.2, getTerrainHeight(-2.2,3.0)-CHAR_FOOT_HEIGHT, 3.0);
@@ -459,9 +375,32 @@ function clampToMap(x:number,z:number){
   };
 }
 
+function clearGround(sc:SceneObjects| null,x:number,z:number,y:number) {
+  if(sc?.trail.walls.some(b=>x>b.min.x-.26&&x<b.max.x+.26&&z>b.min.z-.26&&z<b.max.z+.26&&y+1.4>b.min.y&&y<b.max.y)) return false;
+  return !sc?.worldColliders.some(c=>Math.abs(c.x-x)<c.radius+.34&&Math.abs(c.z-z)<c.radius+.34&&
+    (c.x<10||y<getTerrainHeight(c.x,c.z)+2.6)&&Math.hypot(x-c.x,z-c.z)<c.radius+.34);
+}
+function supportHeight(sc:SceneObjects|null,x:number,z:number,foot:number) {
+  let height=getTerrainHeight(x,z);
+  const dockTop=getTerrainHeight(0,2.6);
+  if(x>=-1.3&&x<=1.3&&z>=-0.18&&z<=2.81&&foot>=dockTop-.075) height=Math.max(height,dockTop);
+  for(const b of sc?.trail.platforms??[]){
+    if(x>=b.min.x&&x<=b.max.x&&z>=b.min.z&&z<=b.max.z&&foot>=b.max.y-.075)height=Math.max(height,b.max.y);
+  }
+  return height;
+}
+function canGroundStep(sc:SceneObjects|null,from:Point,to:Point,climbing=false,foot=-Infinity) {
+  const [x,z]=to;
+  if(extraLakeAt(x,z,-.045)||!onLand(x,z,0)||!clearGround(sc,x,z,supportHeight(sc,x,z,foot))) return false;
+  if(x<=10&&from[0]<=10) return true;
+  const grade=uphillGrade(from,to,getTerrainHeight);
+  return climbing?(grade<4.65&&grade>-2.8):Math.abs(grade)<.93;
+}
+
 function buildScene(container:HTMLDivElement) {
   const W=window.innerWidth, H=window.innerHeight;
   const worldColliders:{x:number;z:number;radius:number}[]=[];
+  const cameraOccluders:THREE.Object3D[]=[];
   const contactShadowSpots:{x:number;z:number;radiusX:number;radiusZ:number}[]=[];
   const addGroundContact=(x:number,z:number,radiusX:number,radiusZ=radiusX)=>{
     contactShadowSpots.push({x,z,radiusX,radiusZ});
@@ -563,24 +502,27 @@ function buildScene(container:HTMLDivElement) {
   skyDome.renderOrder=-2;
   skyDome.frustumCulled=false;
   scene.add(skyDome);
-
-  const sunDisc=new THREE.Mesh(
-      new THREE.SphereGeometry(1.5,20,14),
-    new THREE.MeshBasicMaterial({color:0xffe9b6,toneMapped:false})
-  );
-  const sunGlow=new THREE.Mesh(
-      new THREE.SphereGeometry(4.5,16,12),
-    new THREE.MeshBasicMaterial({color:0xffd3a0,transparent:true,opacity:0.16,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false})
-  );
-  const moonDisc=new THREE.Mesh(
-    new THREE.SphereGeometry(1.35,18,12),
-    new THREE.MeshBasicMaterial({color:0xe1edff,toneMapped:false})
-  );
-  const moonGlow=new THREE.Mesh(
-    new THREE.SphereGeometry(3.4,16,12),
-    new THREE.MeshBasicMaterial({color:0x9fc9ff,transparent:true,opacity:0.09,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false})
-  );
-  scene.add(sunDisc,sunGlow,moonDisc,moonGlow);
+  const discCanvas=document.createElement("canvas");
+  discCanvas.width=discCanvas.height=64;
+  const discContext=discCanvas.getContext("2d")!;
+  const discGradient=discContext.createRadialGradient(32,32,14,32,32,32);
+  discGradient.addColorStop(0,"rgba(255,255,255,1)");
+  discGradient.addColorStop(0.62,"rgba(255,255,255,0.94)");
+  discGradient.addColorStop(1,"rgba(255,255,255,0)");
+  discContext.fillStyle=discGradient;
+  discContext.fillRect(0,0,64,64);
+  const discTexture=new THREE.CanvasTexture(discCanvas);
+  discTexture.colorSpace=THREE.SRGBColorSpace;
+  const sunDisc=new THREE.Sprite(new THREE.SpriteMaterial({map:discTexture,color:0xffe2b8,transparent:true,opacity:0,depthWrite:false,toneMapped:false,fog:false,depthTest:true}));
+  sunDisc.scale.set(0.4,0.4,1);
+  sunDisc.renderOrder=10;
+  sunDisc.frustumCulled=false;
+  scene.add(sunDisc);
+  const moonDisc=new THREE.Sprite(new THREE.SpriteMaterial({map:discTexture,color:0xe1efff,transparent:true,opacity:0,depthWrite:false,toneMapped:false,fog:false,depthTest:true}));
+  moonDisc.scale.set(0.32,0.32,1);
+  moonDisc.renderOrder=10;
+  moonDisc.frustumCulled=false;
+  scene.add(moonDisc);
 
   const cloudShape=new THREE.Shape();
   cloudShape.moveTo(-2.8,-0.1);cloudShape.lineTo(-2.2,0.28);cloudShape.lineTo(-1.25,0.2);
@@ -647,26 +589,16 @@ function buildScene(container:HTMLDivElement) {
   // ── Terrain (organic valley floor) ───────────────────────
   // Pond centre & radii used for slope math
   const PCX=0, PCZ=-6, PRX=9.2, PRZ=7.2;
-  const terrGeo=new THREE.PlaneGeometry(100,90,52,52);
+  const terrGeo=new THREE.PlaneGeometry(140,118,140,118);
   terrGeo.rotateX(-Math.PI/2);
+  terrGeo.translate(20,0,-15);
   const tp=terrGeo.attributes.position as THREE.BufferAttribute;
   const colors=new Float32Array(tp.count*3);
   for(let i=0;i<tp.count;i++){
     const tx=tp.getX(i), tz=tp.getZ(i);
     const ex=(tx-PCX)/PRX, ez=(tz-PCZ)/PRZ;
     const eld=Math.sqrt(ex*ex+ez*ez);
-    const base=Math.sin(tx*0.21)*0.9+Math.cos(tz*0.17)*0.7+Math.sin(tx*0.48+tz*0.35)*0.35;
-    let y:number;
-    if(eld<1.0){
-      y=-0.08; // pond bed
-    } else if(eld<1.38){
-      const t=Math.max(0,Math.min(1,(eld-1.0)/0.38));
-      // smooth cubic ease
-      const te=t*t*(3-2*t);
-      y=-0.08*(1-te)+base*te;
-    } else {
-      y=base;
-    }
+    const y=getTerrainHeight(tx,tz);
     tp.setY(i,y);
 
     const waterBlend=Math.max(0,Math.min(1,1-Math.max(0,eld-1.0)/0.75));
@@ -687,6 +619,13 @@ function buildScene(container:HTMLDivElement) {
       c.copy(grass).lerp(moss,0.2+pattern*0.18);
     }
     c.offsetHSL((pattern-0.5)*0.035,0,waterBlend*0.025 - 0.018 + (pattern-0.5)*0.035);
+    if(tx>10){
+      const green=new THREE.Color(y>16?0x769063:0x6e864b);
+      const ledge=new THREE.Color(y>15?0x7c8585:0x626e64);
+      const grade=Math.hypot(getTerrainHeight(tx+.4,tz)-getTerrainHeight(tx-.4,tz),getTerrainHeight(tx,tz+.4)-getTerrainHeight(tx,tz-.4))/.8;
+      green.lerp(ledge,Math.min(.9,grade*.65)).offsetHSL(0,0,(pattern-.5)*.11);
+      c.lerp(green,Math.min(1,(tx-10)/5));
+    }
     colors[i*3]=c.r; colors[i*3+1]=c.g; colors[i*3+2]=c.b;
   }
   terrGeo.setAttribute("color",new THREE.BufferAttribute(colors,3));
@@ -699,40 +638,43 @@ function buildScene(container:HTMLDivElement) {
   const mkPeak=(px:number,pz:number,h:number,r:number,c:number,segs:number,snowRatio:number)=>{
     const g=new THREE.Group();
     // Jagged rock body — slightly off-axis cone
-    const body=new THREE.Mesh(new THREE.ConeGeometry(r,h,segs,1),fm(c));
+    const rockMaterial=fm(c);
+    rockMaterial.emissive.setHex(0x35414c);
+    rockMaterial.emissiveIntensity=0.62;
+    const body=new THREE.Mesh(new THREE.ConeGeometry(r,h,segs,1),rockMaterial);
     body.position.y=0; g.add(body);
     // Secondary bump for less-perfect silhouette
-    const bump=new THREE.Mesh(new THREE.ConeGeometry(r*0.55,h*0.7,segs-1,1),fm(c));
+    const bump=new THREE.Mesh(new THREE.ConeGeometry(r*0.55,h*0.7,segs-1,1),rockMaterial);
     bump.position.set(r*0.28,h*0.08,r*0.14); g.add(bump);
     // Snow cap
     if(snowRatio>0){
       const snow=new THREE.Mesh(new THREE.ConeGeometry(r*snowRatio,h*snowRatio*1.1,segs,1),fm(0xdce8ee));
-      snow.position.y=h*(0.5-snowRatio*0.4); g.add(snow);
+      snow.position.y=h*(0.5-snowRatio*0.55); g.add(snow);
     }
     g.position.set(px,h/2-2,pz); g.rotation.y=Math.random()*Math.PI;
-    scene.add(g);
+    scene.add(g); cameraOccluders.push(g);
   };
 
   // Far backdrop — behind the pond (large, heavy)
-  mkPeak(-4,-34,32,16,0x2b3542,5,0.32);
-  mkPeak(12,-38,28,14,0x303848,5,0.28);
-  mkPeak(-18,-36,30,15,0x282e3c,6,0.30);
-  mkPeak(26,-32,24,12,0x2e3848,5,0.25);
-  mkPeak(-28,-30,26,13,0x263040,5,0.28);
-  mkPeak(3,-44,38,19,0x242a38,5,0.35);
-  mkPeak(-10,-42,34,17,0x202838,6,0.32);
+  mkPeak(-4,-34,32,16,0x46525d,5,0.32);
+  mkPeak(12,-38,28,14,0x4b5662,5,0.28);
+  mkPeak(-18,-36,30,15,0x46515d,6,0.30);
+  mkPeak(37,-67,36,18,0x4c5864,5,0.25);
+  mkPeak(-28,-30,26,13,0x45515e,5,0.28);
+  mkPeak(3,-44,38,19,0x414d5a,5,0.35);
+  mkPeak(-10,-42,34,17,0x46525f,6,0.32);
   // Side ridges (flanking the valley)
-  mkPeak(32,-18,20,10,0x303848,5,0.22);
+  mkPeak(88,-48,34,13,0x303848,5,0.22);
   mkPeak(-32,-20,22,11,0x2a3444,5,0.24);
-  mkPeak(36,-8,18,9,0x343c4c,5,0.20);
+  mkPeak(92,-24,25,12,0x343c4c,5,0.20);
   mkPeak(-36,-6,20,10,0x2c3644,5,0.22);
-  mkPeak(30,4,16,8,0x38404e,5,0.18);
+  mkPeak(91,0,27,13,0x38404e,5,0.18);
   mkPeak(-30,6,17,9,0x303848,5,0.20);
   // Near shoulders (close, smaller — frame the scene)
   mkPeak(-20,-16,14,7,0x3a4454,5,0.16);
-  mkPeak(20,-14,13,6,0x3c4656,5,0.14);
+  mkPeak(27,-43,21,10,0x3c4656,5,0.14);
   mkPeak(-16,-10,11,5,0x404a5a,5,0.12);
-  mkPeak(16,-8,10,5,0x424c5c,5,0.10);
+  mkPeak(23,-26,14,6,0x424c5c,5,0.10);
 
   // ── Pine tree groves (natural clusters, not ring) ─────────
   const makePine=(x:number,z:number,h:number,tilt=0,ry=0)=>{
@@ -759,7 +701,8 @@ function buildScene(container:HTMLDivElement) {
     return g;
   };
   const addPine=(x:number,z:number,h:number,tilt=0,ry=0)=>{
-    scene.add(makePine(x,z,h,tilt,ry));
+    const pine=makePine(x,z,h,tilt,ry);
+    scene.add(pine); cameraOccluders.push(pine);
     addGroundContact(x,z,0.62,0.52);
     worldColliders.push({x,z,radius:0.48});
   };
@@ -920,12 +863,12 @@ function buildScene(container:HTMLDivElement) {
     shader.vertexShader=shader.vertexShader
       .replace("#include <common>","#include <common>\nvarying vec3 vPondWorldPosition;\nuniform float uPondTime;\nuniform float uPondWave;")
       .replace("#include <begin_vertex>","#include <begin_vertex>\ntransformed.y += sin(position.x * 0.72 + uPondTime * 0.72) * cos(position.z * 0.63 - uPondTime * 0.58) * uPondWave;")
-      .replace("#include <worldpos_vertex>","#include <worldpos_vertex>\nvPondWorldPosition = worldPosition.xyz;");
+      .replace("#include <worldpos_vertex>","#include <worldpos_vertex>\nvPondWorldPosition = (modelMatrix * vec4(transformed, 1.0)).xyz;");
     shader.fragmentShader=shader.fragmentShader
       .replace("#include <common>","#include <common>\nvarying vec3 vPondWorldPosition;\nuniform float uPondTime;\nuniform float uPondFoam;\nuniform float uPondCaustics;\nuniform vec3 uPondRimColor;\nuniform vec3 uPondGlintColor;\nuniform vec3 uPondSunDirection;")
       .replace("#include <normal_fragment_maps>","#include <normal_fragment_maps>\nfloat pondFacing = max(dot(normal, normalize(vViewPosition)), 0.0);\nfloat pondFresnel = pow(1.0 - pondFacing, 3.0);\nfloat pondEdge = length(vec2(vPondWorldPosition.x / 8.4, (vPondWorldPosition.z + 5.0) / 7.25));\nfloat foamMotion = sin(vPondWorldPosition.x * 4.1 + vPondWorldPosition.z * 3.4 - uPondTime * 2.2) * 0.012;\nfloat pondFoam = (1.0 - smoothstep(0.008, 0.075, abs(pondEdge - 1.0 + foamMotion))) * uPondFoam;\nvec3 sunViewDirection = normalize(mat3(viewMatrix) * uPondSunDirection);\nfloat pondGlint = pow(max(dot(reflect(-sunViewDirection, normal), normalize(vViewPosition)), 0.0), 52.0);\nfloat causticA = sin(vPondWorldPosition.x * 1.7 + uPondTime * 0.48) * sin(vPondWorldPosition.z * 1.9 - uPondTime * 0.39);\nfloat causticB = sin((vPondWorldPosition.x + vPondWorldPosition.z) * 1.25 - uPondTime * 0.27);\nfloat pondCaustic = pow(max(0.0, causticA * causticB), 2.0) * uPondCaustics;\ndiffuseColor.rgb = mix(diffuseColor.rgb, uPondRimColor, pondFresnel * 0.42);\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.87, 0.94, 0.84), pondFoam * 0.55);\ndiffuseColor.rgb += uPondGlintColor * (pondGlint * 0.16 + pondCaustic * 0.08);");
   };
-  waterMaterial.customProgramCacheKey=()=>"film-n-fish-water-v1";
+  waterMaterial.customProgramCacheKey=()=>"film-n-fish-water-v2";
   const waterMesh=new THREE.Mesh(waterGeoPlane,waterMaterial);
   // ShapeGeometry coords already map to world XZ — no offset needed
   waterMesh.position.set(0,0.05,0); waterMesh.receiveShadow=false; scene.add(waterMesh);
@@ -1033,6 +976,8 @@ function buildScene(container:HTMLDivElement) {
   // Fishing rod — in char local space: extends +Z in local (= -Z world after rotation = toward pond)
   const rod=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.038,2.8,5),fm(0x8a6028));
   rod.position.set(0.55,2.58,0.4); rod.rotation.set(0.22,0,-0.18); rod.castShadow=true; bodyRoot.add(rod);
+  const leafGlider=buildLeafGlider();
+  char.add(leafGlider);
   char.position.copy(CHAR_POS);
   char.rotation.y=Math.PI; // now faces -Z = toward pond
   scene.add(char);
@@ -1071,7 +1016,8 @@ function buildScene(container:HTMLDivElement) {
   const campLight=new THREE.PointLight(0xff5c14,6,13);
   campLight.position.y=0.95; campfire.add(campLight);
   // Campfire — visible NW bank clearing, not buried in grove
-  campfire.position.set(-4.8,getTerrainHeight(-4.8,3.2),3.2);
+  const campfireX=-4.8,campfireZ=3.2,campfireY=getTerrainHeight(campfireX,campfireZ);
+  campfire.position.set(campfireX,campfireY,campfireZ);
   campfire.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
   scene.add(campfire);addGroundContact(-4.8,3.2,0.72,0.62);
   campLight.intensity=6; campLight.distance=16;
@@ -1113,7 +1059,7 @@ function buildScene(container:HTMLDivElement) {
   tbBody.position.y=0.14; tbG.add(tbBody);
   const tbl=new THREE.Mesh(new THREE.BoxGeometry(0.65,0.06,0.38),fm(0x587848));
   tbl.position.y=0.31; tbG.add(tbl);
-  tbG.position.set(-2.2,getTerrainHeight(-2.2,3.0),3.0); scene.add(tbG);
+  tbG.position.set(-3.2,getTerrainHeight(-3.2,3.5),3.5); scene.add(tbG);
   tbG.traverse(object=>{if((object as THREE.Mesh).isMesh)(object as THREE.Mesh).castShadow=true;});
   addGroundContact(-2.2,3.0,0.42,0.3);
 
@@ -1361,15 +1307,16 @@ function buildScene(container:HTMLDivElement) {
   const raycaster=new THREE.Raycaster();
 
   const easterEggTarget=new THREE.Mesh(
-    new THREE.ConeGeometry(5.6,8.8,8,1),
+    new THREE.ConeGeometry(7.5,12,8,1),
     new THREE.MeshBasicMaterial({transparent:true,opacity:0,depthWrite:false})
   );
-  easterEggTarget.position.set(-10,27.7,-42);
+  easterEggTarget.position.set(-10,30,-42);
   easterEggTarget.userData.isEasterEgg=true;
   easterEggTarget.name="coin-easter-egg";
   scene.add(easterEggTarget);
 
   const aoPoints=[...worldColliders,{x:0,z:2.6,radius:2.7}];
+  const trail=buildTrailScenery(scene,getTerrainHeight,worldColliders);
   for(let i=0;i<tp.count;i++){
     const x=tp.getX(i),z=tp.getZ(i);
     let shade=0;
@@ -1427,46 +1374,22 @@ function buildScene(container:HTMLDivElement) {
   return {
     renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,
     rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,godRays,lilyPads,starMat,grassMesh,grassMaxCount:grassCount,grassWindTime,treeWindTime,
-    skyUniforms,sunDisc,sunGlow,moonDisc,moonGlow,skyClouds,cloudMaterials,contactShadows,
+    skyUniforms,skyClouds,cloudMaterials,contactShadows,
+    sunDisc,moonDisc,
     waterMesh,waterGeoPlane,waterBaseY,waterUniforms,foamMesh,
     ambientLight,sun,hemiLight,canopyMaterials,
     charGroup:char,charShadow:contactShadow,tentG,
     campfire,fireOuter,fireInner,campLight,lanternLight,tentLight,tentGlow,fishShadows,castPlane,raycaster,easterEggTarget,worldColliders,
-    splashSlash,
+    splashSlash,terrMesh,trail,leafGlider,rod,cameraOccluders:[...cameraOccluders,...trail.occluders],campfireX,campfireY,campfireZ,
   };
 }
 
 // ══════════════════════════════════════════════════════════════
-// CREATURE DISPLAY (2D canvas for viewfinder)
+// CREATURE DISPLAY (camera viewfinder)
 // ══════════════════════════════════════════════════════════════
 
 function CreatureDisplay({creature,size=280}:{creature:Creature;size?:number}) {
-  const ref=useRef<HTMLCanvasElement>(null);
-  useEffect(()=>{
-    const canvas=ref.current; if(!canvas) return;
-    const ctx=canvas.getContext("2d")!;
-    let raf:number;
-    const t0=performance.now();
-    const draw=()=>{
-      const t=(performance.now()-t0)/1000;
-      ctx.clearRect(0,0,size,size);
-      const g=ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
-      g.addColorStop(0,"#1e3040"); g.addColorStop(1,"#0a1820");
-      ctx.fillStyle=g; ctx.fillRect(0,0,size,size);
-      ctx.strokeStyle="rgba(80,160,200,0.1)"; ctx.lineWidth=1;
-      for(let r=size*0.1;r<size*0.55;r+=size*0.08){ ctx.beginPath(); ctx.ellipse(size/2,size*0.6,r,r*0.38,0,0,Math.PI*2); ctx.stroke(); }
-      if(creature.rarity!=="common"){
-        const gr=ctx.createRadialGradient(size/2,size*0.56,0,size/2,size*0.56,size*0.45);
-        const c=creature.rarity==="legendary"?"rgba(200,100,255,":"rgba(80,180,255,";
-        gr.addColorStop(0,c+"0.2)"); gr.addColorStop(1,c+"0)");
-        ctx.fillStyle=gr; ctx.beginPath(); ctx.arc(size/2,size*0.56,size*0.45,0,Math.PI*2); ctx.fill();
-      }
-      DRAW_FNS[creature.id]?.(ctx,size/2,size*0.57,t);
-      raf=requestAnimationFrame(draw);
-    };
-    draw(); return ()=>cancelAnimationFrame(raf);
-  },[creature,size]);
-  return <canvas ref={ref} width={size} height={size} style={{display:"block"}} />;
+  return <FishPortrait id={creature.id} label={creature.name} style={{width:size,height:size,maxWidth:"100%",background:"#17383e"}} />;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1490,7 +1413,7 @@ function PolaroidCard({photoUrl,creature,sizeCm,rotation,onDone}:{photoUrl:strin
         {/* Masking tape strip at top */}
         <div className="sp-tape" />
         <div className="sp-pol-photo">
-          <img src={photoUrl} alt={creature.name} style={{width:"100%",height:"100%",objectFit:"cover",display:"block",transition:"filter 1.4s ease",filter:filters[stage]}} />
+          <FishPrint id={creature.id} url={photoUrl} label={creature.name} style={{width:"100%",height:"100%",objectFit:"cover",display:"block",transition:"filter 1.4s ease",filter:filters[stage]}} />
           {stage<2&&<div className="sp-pol-dev"><span>{stage===0?"developing...":"almost ready..."}</span></div>}
         </div>
         <div className="sp-pol-label" style={{opacity:stage===2?1:0,transition:"opacity 0.9s ease 0.4s"}}>
@@ -1534,7 +1457,7 @@ function applyRendererSettings(sc:SceneObjects,settings:GameSettings):void {
 }
 
 function initGS():GS {
-  return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:5,biteWindow:0,reelMeter:0.5,reelTarget:0.5,reelTargetSize:0.22,reelHoldTime:0,reelStallTime:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],slash:null,mouseDown:false};
+  return {phase:"idle",time:0,chargeLevel:0,chargeStartTime:0,castAnimT:0,bobberLanded:false,biteTimer:0,biteDelay:5,biteWindow:0,currentCreature:null,currentSizeCm:0,creatureT:0,flashAlpha:0,shakeAmt:0,snapTriggered:false,particles:[],floatTexts:[],slash:null,mouseDown:false};
 }
 
 function pushParticle(gs:GS,particle:P3):void {
@@ -1574,17 +1497,13 @@ export default function App() {
   const floatTextLayerRef=useRef<HTMLDivElement>(null);
   const flashRef=useRef<HTMLDivElement>(null);
   const chargeFillRef=useRef<HTMLDivElement>(null);
-  const reelMeterFillRef=useRef<HTMLDivElement>(null);
-  const reelTargetRef=useRef<HTMLDivElement>(null);
-  const reelHoldFillRef=useRef<HTMLDivElement>(null);
   const biteBubbleRef=useRef<HTMLDivElement>(null);
   const biteProgressRef=useRef<HTMLDivElement>(null);
-  const biteCountdownRef=useRef<HTMLSpanElement>(null);
   const touchJoystickRef=useRef<HTMLDivElement>(null);
   const touchPointerIdRef=useRef<number|null>(null);
   const touchOriginRef=useRef({x:0,y:0});
   const returnToTitleAfterSettingsRef=useRef(false);
-  const skipFirstInvalidAutosaveRef=useRef(false);
+  const skipFirstAutosaveRef=useRef(true);
   // Character smooth movement target (lerp in render3D)
   const charLerpRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
   const charTargetRef=useRef(new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z));
@@ -1596,6 +1515,24 @@ export default function App() {
   const fpRightDragActiveRef=useRef(false);
   const fpPointerLockedRef=useRef(false);
   const moveTargetActiveRef=useRef(false);
+  const waypointsRef=useRef<Point[]>([]);
+  const travelRef=useRef({held:false, mode:"walk" as "walk"|"climb"|"glide"|"fall", stamina:3,
+    safe:new THREE.Vector3(CHAR_POS.x,CHAR_POS.y,CHAR_POS.z), glide:new THREE.Vector3(), vertical:0});
+  const orbitOffsetRef=useRef(new THREE.Vector3(0,15,22));
+  const unobstructedEyeRef=useRef(new THREE.Vector3());
+  const orbitTargetDeltaRef=useRef(new THREE.Vector3());
+  const cameraSampleRef=useRef(new THREE.Vector3());
+  const cameraRayRef=useRef(new THREE.Raycaster());
+  const staminaRef=useRef<HTMLProgressElement>(null);
+  const zoneRef=useRef("Home Pond");
+  const visitorRef=useRef<Visitor|null>(null);
+  const [zone,setZone]=useState("Home Pond");
+  const [nearVisitor,setNearVisitor]=useState<Visitor|null>(null);
+  const [visitor,setVisitor]=useState<Visitor|null>(null);
+  const [trailProgress,setTrailProgress]=useState(EMPTY_TRAIL);
+  const trailProgressRef=useRef(EMPTY_TRAIL);
+  const activeLakeRef=useRef<Lake|undefined>(undefined);
+  const arenaReturnRef=useRef<THREE.Vector3|null>(null);
   const moveKeysRef=useRef({forward:false,back:false,left:false,right:false});
   const sprintRef=useRef(false);
   const moveVelRef=useRef(new THREE.Vector3(0,0,0));
@@ -1613,6 +1550,7 @@ export default function App() {
 
   const clearMovementInputs=useCallback(()=>{
     moveKeysRef.current={forward:false,back:false,left:false,right:false};
+    travelRef.current.held=false;
   },[]);
   const bobberPos=useRef(new THREE.Vector3(0,0,-5));
   const castTarget=useRef(new THREE.Vector3(0,0,-5));
@@ -1625,8 +1563,11 @@ export default function App() {
   const [uiPhase,setUiPhase]=useState<Phase>("idle");
   const [journalOpen,setJournalOpen]=useState(false);
   const [photos,setPhotos]=useState<JournalPhoto[]>([]);
-  const reelMeterVisRef=useRef(0.5);
-  const reelTargetVisRef=useRef(0.5);
+  const [duel,setDuel]=useState<Duel|null>(null);
+  const [duels,setDuels]=useState(EMPTY_DUELS);
+  const [baitEnabled,setBaitEnabled]=useState(false);
+  const [shallows,setShallows]=useState(false);
+  const castBaitRef=useRef(false);
   const [viewCreature,setViewCreature]=useState<Creature|null>(null);
   const [viewSize,setViewSize]=useState(0);
   const [photoData,setPhotoData]=useState<{url:string;creature:Creature;sizeCm:number;rotation:number}|null>(null);
@@ -1648,11 +1589,53 @@ export default function App() {
   const [settings,setSettings]=useState<GameSettings>({...DEFAULT_SETTINGS});
   const [firstPersonMode,setFirstPersonMode]=useState(false);
   const [hasLoadedSave,setHasLoadedSave]=useState(false);
-  gamePausedRef.current=showTitleScreen||showSettings||showStore||showSleepMenu||journalOpen||showResetConfirm;
+  gamePausedRef.current=showTitleScreen||showSettings||showStore||showSleepMenu||journalOpen||showResetConfirm||duel!==null||visitor!==null;
   const settingsRef=useRef(settings);
   settingsRef.current=settings;
-  const saveSnapshotRef=useRef<SavedGame>({photos,fishCoins,ownedItems:Array.from(ownedItems),settings});
-  saveSnapshotRef.current={photos,fishCoins,ownedItems:Array.from(ownedItems),settings};
+  const saveSnapshotRef=useRef<SavedGame>({photos,fishCoins,ownedItems:Array.from(ownedItems),settings,duels,trail:trailProgress});
+  saveSnapshotRef.current={photos,fishCoins,ownedItems:Array.from(ownedItems),settings,duels,trail:trailProgress};
+
+  const updateTrail=useCallback((progress:typeof EMPTY_TRAIL)=>{
+    trailProgressRef.current=progress;
+    setTrailProgress(progress);
+  },[]);
+  const greet=useCallback((npc:Visitor)=>{
+    if(gamePausedRef.current||gsRef.current.phase!=="idle"||Math.hypot(CHAR_POS.x-npc.x,CHAR_POS.z-npc.z)>3.2)return;
+    clearMovementInputs();moveTargetActiveRef.current=false;waypointsRef.current=[];
+    moveVelRef.current.set(0,0,0);
+    setVisitor(npc);
+  },[clearMovementInputs]);
+  const leaveDialogue=useCallback(()=>{setVisitor(null);requestAnimationFrame(()=>rootRef.current?.focus());},[]);
+  const finishFavor=useCallback(()=>{
+    if(!visitor)return;
+    const next=completeFavor(trailProgressRef.current,visitor.id);
+    if(next===trailProgressRef.current)return;
+    updateTrail(next);
+    if(visitor.id==="pip")setDuels(current=>({...current,bait:current.bait+3}));
+    audioRef.current?.playSuccess();
+  },[visitor,updateTrail]);
+
+  const startTravel=useCallback(()=>{
+    if(gamePausedRef.current||gsRef.current.phase!=="idle") return;
+    const travel=travelRef.current;
+    travel.held=true;
+    if(travel.mode==="glide"){
+      travel.mode="fall";travel.glide.set(0,0,0);travel.held=false;return;
+    }
+    if(travel.stamina<.3||travel.mode==="climb")return;
+    const ground=getTerrainHeight(CHAR_POS.x,CHAR_POS.z);
+    const facing=charFacingYawRef.current;
+    const forward=moveVelRef.current.lengthSq()>.25?moveVelRef.current:travel.glide.set(Math.sin(facing),0,Math.cos(facing));
+    const aimX=forward.x,aimZ=forward.z;
+    const ahead=getTerrainHeight(CHAR_POS.x+Math.sign(aimX)*.72,CHAR_POS.z+Math.sign(aimZ)*.72);
+    if(travel.mode==="fall"||(ground>3.8&&ahead-ground<.56)){
+      travel.mode="glide";
+      travel.vertical=0;
+      travel.glide.set(aimX,0,aimZ).normalize();
+      CHAR_POS.y+=.92;
+      moveTargetActiveRef.current=false;waypointsRef.current=[];
+    }
+  },[]);
 
   const sleepToTime=useCallback((target:number)=>{
     setShowSleepMenu(false);
@@ -1676,11 +1659,11 @@ export default function App() {
     audioRef.current.setWaterSounds(current.waterSounds);
   },[]);
 
-  const saveGame=useCallback(()=>{
+  const saveGame=useCallback((snapshot=saveSnapshotRef.current)=>{
     if(typeof window==="undefined") return;
     let result;
     try {
-      result=writeSavedGame(window.localStorage,saveSnapshotRef.current);
+      result=writeSavedGame(window.localStorage,snapshot);
     } catch(error) {
       setSaveNotice(`Save failed: ${error instanceof Error?error.message:"browser storage is unavailable."}`);
       return;
@@ -1708,10 +1691,6 @@ export default function App() {
     gs.mouseDown=false;
     gs.bobberLanded=false;
     gs.biteTimer=0;
-    gs.reelMeter=0.5;
-    gs.reelTarget=0.5;
-    gs.reelHoldTime=0;
-    gs.reelStallTime=0;
     gs.flashAlpha=0;
     gs.floatTexts.forEach(text=>text.element?.remove());
     gs.floatTexts=[];
@@ -1728,6 +1707,7 @@ export default function App() {
     setShowSleepMenu(false);
     setJournalOpen(false);
     setShowResetConfirm(false);
+    setVisitor(null);
     setShowTitleScreen(true);
   },[clearMovementInputs]);
 
@@ -1745,7 +1725,7 @@ export default function App() {
     ripplePulseRef.current=gs.time;
     for(let i=0;i<n;i++){
       const a=(Math.random()-0.5)*Math.PI*2,sp=1.5+Math.random()*4;
-      pushParticle(gs,{x,y:0,z,vx:Math.cos(a)*sp,vy:2.5+Math.random()*4.5,vz:Math.sin(a)*sp,life:0.5+Math.random()*0.65,maxLife:1.15,r:0.35+Math.random()*0.3,g:0.78+Math.random()*0.22,b:0.9,sz:0.08+Math.random()*0.14,type:"splash"});
+      pushParticle(gs,{x,y:activeLakeRef.current?.y??0,z,vx:Math.cos(a)*sp,vy:2.5+Math.random()*4.5,vz:Math.sin(a)*sp,life:0.5+Math.random()*0.65,maxLife:1.15,r:0.35+Math.random()*0.3,g:0.78+Math.random()*0.22,b:0.9,sz:0.08+Math.random()*0.14,type:"splash"});
     }
   },[]);
 
@@ -1773,7 +1753,7 @@ export default function App() {
       const life = willBite ? 1.4 + Math.random()*0.55 : 0.9 + Math.random()*0.45;
       pushParticle(gs,{
         x:px,
-        y:0.02 + Math.random()*0.04,
+        y:(activeLakeRef.current?.y??0)+0.02 + Math.random()*0.04,
         z:pz,
         vx,vz,vy:Math.random()*0.02,
         life,maxLife:life,
@@ -1802,22 +1782,7 @@ export default function App() {
     gs.floatTexts.push({wx,wy,wz,vy:-1.3,text,color,life:2.8,maxLife:2.8,scale:0,sx:x,sy:y,element});
   },[project3D]);
 
-  const capturePhoto=useCallback((creature:Creature,sizeCm:number)=>{
-    const sz=220,off=document.createElement("canvas");
-    off.width=sz; off.height=sz;
-    const oc=off.getContext("2d")!;
-    const g=oc.createRadialGradient(sz/2,sz/2,0,sz/2,sz/2,sz/2);
-    g.addColorStop(0,"#1e3040"); g.addColorStop(1,"#0a1820");
-    oc.fillStyle=g; oc.fillRect(0,0,sz,sz);
-    if(creature.rarity!=="common"){
-      const gr=oc.createRadialGradient(sz/2,sz*0.56,0,sz/2,sz*0.56,sz*0.44);
-      const col=creature.rarity==="legendary"?"rgba(200,100,255,":"rgba(80,180,255,";
-      gr.addColorStop(0,col+"0.2)"); gr.addColorStop(1,col+"0)");
-      oc.fillStyle=gr; oc.beginPath(); oc.arc(sz/2,sz*0.56,sz*0.44,0,Math.PI*2); oc.fill();
-    }
-    DRAW_FNS[creature.id]?.(oc,sz/2,sz*0.56,0.8+Math.random()*4);
-    return off.toDataURL();
-  },[]);
+  const capturePhoto=useCallback((creature:Creature)=>captureFishPhoto(creature.id,0.8+Math.random()*4),[]);
 
   // ── Cast target scaling ───────────────────────────────────────────────
   // When the player charges a cast, the throw should travel farther. This helper
@@ -1835,10 +1800,11 @@ export default function App() {
     const maxDist=Math.max(1.5,rawLen);
     const chargedDist=1.5+(maxDist-1.5)*Math.max(0.08,gs.chargeLevel);
     const result=scaledTargetResultRef.current.copy(origin).addScaledVector(dir,chargedDist);
-    const clamped=clampToWater(result.x,result.z);
+    const lake=activeLakeRef.current;
+    const clamped=lake?clampExtraWater(result.x,result.z,lake):clampToWater(result.x,result.z);
     result.x=clamped.x;
     result.z=clamped.z;
-    result.y=0;
+    result.y=lake?.y??0;
     return result;
   },[]);
 
@@ -1856,6 +1822,7 @@ export default function App() {
   // each phase of the catch loop.
   const updateGame=useCallback((dt:number)=>{
     const gs=gsRef.current;
+    const lake=activeLakeRef.current, waterY=lake?.y??0;
     gs.time+=dt;
     gs.flashAlpha=Math.max(0,gs.flashAlpha-dt*2.5);
     gs.shakeAmt*=0.78;
@@ -1865,6 +1832,8 @@ export default function App() {
       const keys=moveKeysRef.current;
       const target=charTargetRef.current;
       const sc=threeRef.current;
+      const travel=travelRef.current;
+      const capacity=featherCapacity(trailProgressRef.current);
       const inputForward=(keys.forward?1:0)+(keys.back?-1:0);
       const inputSide=(keys.right?1:0)+(keys.left?-1:0);
       const inputLen=Math.hypot(inputForward,inputSide);
@@ -1874,7 +1843,7 @@ export default function App() {
         if(firstPersonMode){
           moveDir.set(0,0,-1).applyAxisAngle(worldUpRef.current,fpLookYawRef.current);
         } else {
-          const orbitDir=orbitDirRef.current.subVectors(sc.controls.target, sc.camera.position).setY(0);
+          const orbitDir=orbitDirRef.current.copy(orbitOffsetRef.current).negate().setY(0);
           if(orbitDir.lengthSq()>0.0001){
             moveDir.copy(orbitDir.normalize());
           } else {
@@ -1891,11 +1860,11 @@ export default function App() {
       }
 
       if(inputLen>0){
-        moveTargetActiveRef.current=false;
+        moveTargetActiveRef.current=false;waypointsRef.current=[];
         const rightDir=rightDirRef.current.crossVectors(moveDir,worldUpRef.current).normalize();
         const desiredVx=(rightDir.x*(inputSide/inputLen))+(moveDir.x*(inputForward/inputLen));
         const desiredVz=(rightDir.z*(inputSide/inputLen))+(moveDir.z*(inputForward/inputLen));
-        const desiredSpeed=sprintRef.current?6.6:4.4;
+        const desiredSpeed=travel.mode==="climb"?2.2:sprintRef.current?6.6:4.4;
         moveVelRef.current.x+=(desiredVx*desiredSpeed-moveVelRef.current.x)*Math.min(1,dt*13);
         moveVelRef.current.z+=(desiredVz*desiredSpeed-moveVelRef.current.z)*Math.min(1,dt*13);
         charFacingYawRef.current=Math.atan2(desiredVx,desiredVz);
@@ -1903,12 +1872,15 @@ export default function App() {
         const dx=target.x-CHAR_POS.x;
         const dz=target.z-CHAR_POS.z;
         const dist=Math.hypot(dx,dz);
-        if(dist>0.06){
+        if(dist>0.14 || (waypointsRef.current.length===0&&dist>0.06)){
           const desiredSpeed=Math.min(4.2,dist/Math.max(dt,0.001)*0.7);
           const desiredVx=(dx/dist)*desiredSpeed;
           const desiredVz=(dz/dist)*desiredSpeed;
           moveVelRef.current.x+=(desiredVx-moveVelRef.current.x)*Math.min(1,dt*9);
           moveVelRef.current.z+=(desiredVz-moveVelRef.current.z)*Math.min(1,dt*9);
+        } else if(waypointsRef.current.length){
+          const [x,z]=waypointsRef.current.shift()!;
+          target.set(x,getTerrainHeight(x,z),z);
         } else {
           moveTargetActiveRef.current=false;
           const brake=Math.exp(-dt*11);
@@ -1921,37 +1893,92 @@ export default function App() {
         moveVelRef.current.z*=brake;
       }
 
-      const nextX=CHAR_POS.x+moveVelRef.current.x*dt;
-      const nextZ=CHAR_POS.z+moveVelRef.current.z*dt;
-      const clamped=clampToMap(nextX,nextZ);
-      const currentOnLand=onLand(CHAR_POS.x,CHAR_POS.z,0);
-      const canWalkTo=(x:number,z:number)=>{
-        const canEnterWater=onLand(x,z,0.45)||(currentOnLand&&onLand(x,z,0));
-        if(!canEnterWater) return false;
-        return !sc?.worldColliders.some(collider=>Math.hypot(x-collider.x,z-collider.z)<collider.radius+0.34);
-      };
-      if(canWalkTo(clamped.x,clamped.z)){
-        CHAR_POS.x=clamped.x;
-        CHAR_POS.z=clamped.z;
+      if(travel.mode==="glide"||travel.mode==="fall"){
+        if(travel.mode==="glide"){
+          const steer=moveVelRef.current;
+          if(inputLen>0&&steer.lengthSq()>.09)travel.glide.lerp(cameraSampleRef.current.copy(steer).normalize(),Math.min(1,dt*4)).normalize();
+          travel.stamina=Math.max(0,travel.stamina-dt*.28);
+          travel.vertical=-1.85;
+          if(travel.stamina===0)travel.mode="fall";
+          charFacingYawRef.current=Math.atan2(travel.glide.x,travel.glide.z);
+        } else {
+          travel.vertical=Math.max(-12,travel.vertical-10*dt);
+          if(inputLen>0&&moveVelRef.current.lengthSq()>.05)travel.glide.lerp(cameraSampleRef.current.copy(moveVelRef.current).normalize(),Math.min(1,dt*3)).normalize();
+        }
+        const speed=travel.mode==="glide"?10.8:4.6;
+        const next=clampToMap(CHAR_POS.x+travel.glide.x*dt*speed,CHAR_POS.z+travel.glide.z*dt*speed);
+        const nextGround=supportHeight(sc,next.x,next.z,CHAR_POS.y+CHAR_FOOT_HEIGHT)-CHAR_FOOT_HEIGHT;
+        const nextY=CHAR_POS.y+travel.vertical*dt;
+        if(nextGround<=CHAR_POS.y+.44&&clearGround(sc,next.x,next.z,Math.max(nextY,nextGround)+CHAR_FOOT_HEIGHT)){
+          CHAR_POS.x=next.x;CHAR_POS.z=next.z;
+        }
+        CHAR_POS.y=nextY;
+        const floor=supportHeight(sc,CHAR_POS.x,CHAR_POS.z,CHAR_POS.y+CHAR_FOOT_HEIGHT-travel.vertical*dt)-CHAR_FOOT_HEIGHT;
+        if(CHAR_POS.y<=floor){
+          if(extraLakeAt(CHAR_POS.x,CHAR_POS.z,-.045)||!onLand(CHAR_POS.x,CHAR_POS.z,0)){
+            const lake=extraLakeAt(CHAR_POS.x,CHAR_POS.z);
+            const cx=lake?.x??0, cz=lake?.z??-5;
+            const dx=CHAR_POS.x-cx,dz=CHAR_POS.z-cz;
+            const len=Math.max(.1,Math.hypot(dx,dz));
+            let found=false;
+            for(let d=1;d<14;d+=.4){
+              const x=CHAR_POS.x+dx/len*d,z=CHAR_POS.z+dz/len*d;
+              if(!extraLakeAt(x,z,.015)&&onLand(x,z,0)&&clearGround(sc,x,z,getTerrainHeight(x,z))){
+                CHAR_POS.set(x,getTerrainHeight(x,z)-CHAR_FOOT_HEIGHT,z);found=true;break;
+              }
+            }
+            if(!found)CHAR_POS.copy(travel.safe);
+          } else CHAR_POS.y=floor;
+          travel.mode="walk";travel.vertical=0;moveVelRef.current.set(0,0,0);
+        }
       } else {
-        let slid=false;
-        const xOnly=clampToMap(nextX,CHAR_POS.z);
-        if(canWalkTo(xOnly.x,xOnly.z)){
-          CHAR_POS.x=xOnly.x;
-          slid=true;
+        const nextX=CHAR_POS.x+moveVelRef.current.x*dt;
+        const nextZ=CHAR_POS.z+moveVelRef.current.z*dt;
+        const origin:Point=[CHAR_POS.x,CHAR_POS.z];
+        const clamped=clampToMap(nextX,nextZ);
+        const grade=uphillGrade(origin,[clamped.x,clamped.z],getTerrainHeight);
+        const climbing=travel.held&&travel.stamina>.01&&grade>.6&&canClimbAt(CHAR_POS.x,CHAR_POS.z)&&gs.phase==="idle";
+        const stepTo=(x:number,z:number)=>canGroundStep(sc,origin,[x,z],climbing,CHAR_POS.y+CHAR_FOOT_HEIGHT);
+        if(stepTo(clamped.x,clamped.z)){
+          CHAR_POS.x=clamped.x;CHAR_POS.z=clamped.z;
+        } else if(grade<-.93&&inputLen>0&&gs.phase==="idle"&&CHAR_POS.x>10){
+          travel.mode=travel.held&&travel.stamina>.25?"glide":"fall";
+          travel.glide.copy(moveVelRef.current).normalize();
+          travel.vertical=-.5;
         } else {
-          moveVelRef.current.x=0;
+          const xOnly=clampToMap(nextX,CHAR_POS.z), zOnly=clampToMap(CHAR_POS.x,nextZ);
+          const dx=Math.abs(xOnly.x-CHAR_POS.x),dz=Math.abs(zOnly.z-CHAR_POS.z);
+          if(dx>.001&&stepTo(xOnly.x,xOnly.z)){CHAR_POS.x=xOnly.x;moveVelRef.current.z=0;}
+          else if(dz>.001&&stepTo(zOnly.x,zOnly.z)){CHAR_POS.z=zOnly.z;moveVelRef.current.x=0;}
+          else {moveTargetActiveRef.current=false;waypointsRef.current=[];moveVelRef.current.set(0,0,0);}
         }
-        const zOnly=clampToMap(CHAR_POS.x,nextZ);
-        if(canWalkTo(zOnly.x,zOnly.z)){
-          CHAR_POS.z=zOnly.z;
-          slid=true;
-        } else {
-          moveVelRef.current.z=0;
+        if(travel.mode!=="glide"&&travel.mode!=="fall"){
+          const ground=supportHeight(sc,CHAR_POS.x,CHAR_POS.z,CHAR_POS.y+CHAR_FOOT_HEIGHT)-CHAR_FOOT_HEIGHT;
+          if(CHAR_POS.y-ground>.75){travel.mode="fall";travel.glide.copy(moveVelRef.current).normalize();travel.vertical=0;}
+          else CHAR_POS.y=ground;
+          if(climbing){
+            travel.mode="climb";travel.stamina=Math.max(0,travel.stamina-dt*.77);
+          } else if(CHAR_POS.y-ground<=.75) {
+            travel.mode="walk";
+            travel.stamina=Math.min(capacity,travel.stamina+dt*.92);
+            travel.safe.copy(CHAR_POS);
+          }
         }
-        if(moveTargetActiveRef.current&&!slid) moveTargetActiveRef.current=false;
       }
-      CHAR_POS.y=getTerrainHeight(CHAR_POS.x,CHAR_POS.z)-CHAR_FOOT_HEIGHT;
+      if(staminaRef.current){staminaRef.current.max=capacity;staminaRef.current.value=travel.stamina;}
+      const area=zoneAt(CHAR_POS.x,CHAR_POS.z);
+      if(area!==zoneRef.current){zoneRef.current=area;setZone(area);}
+      const nearby=gs.phase==="idle"&&travel.mode==="walk"?(VISITORS.find(n=>Math.hypot(n.x-CHAR_POS.x,n.z-CHAR_POS.z)<3)??null):null;
+      if(nearby!==visitorRef.current){visitorRef.current=nearby;setNearVisitor(nearby);}
+      const pickup=sc?.trail.items.find(({info,y})=>!trailProgressRef.current.collected.includes(info.id)&&
+        Math.abs(CHAR_POS.y+.8-y)<1.25&&Math.hypot(CHAR_POS.x-info.x,CHAR_POS.z-info.z)<1.03);
+      if(pickup){
+        const {info}=pickup;
+        updateTrail({...trailProgressRef.current,collected:[...trailProgressRef.current.collected,info.id]});
+        if(info.kind==="feather")travel.stamina=featherCapacity(trailProgressRef.current);
+        addFloatText(info.x,pickup.y+1.2,info.z,info.kind==="feather"?"+1 lucky feather":info.kind==="shell"?"+1 shell":info.kind==="hat"?"Mara’s hat found":info.name,"#ffe59a");
+        audioRef.current?.playSuccess();
+      }
       const facing=charFacingYawRef.current;
       ROD_TIP.set(
         CHAR_POS.x+0.8*Math.cos(facing)+0.7*Math.sin(facing),
@@ -1960,17 +1987,13 @@ export default function App() {
       );
     }
 
-    if(["fishing","bite","reeling"].includes(gs.phase)){
+    if(["fishing","bite"].includes(gs.phase)){
       const lineLength=ROD_TIP.distanceTo(bobberPos.current);
       if(lineLength>FISH_LINE_MAX_DISTANCE){
         gs.phase="idle";
         gs.bobberLanded=false;
         gs.currentCreature=null;
         gs.currentSizeCm=0;
-        gs.reelMeter=0.5;
-        gs.reelTarget=0.5;
-        gs.reelTargetSize=0.22;
-        gs.reelHoldTime=0;
         setViewCreature(null);
         setViewSize(0);
         setUiPhase("idle");
@@ -1991,9 +2014,10 @@ export default function App() {
     if(fireflyLimit>0&&Math.random()<dt*dayFx.fireflies&&countParticles(gs,"firefly")<fireflyLimit){
       pushParticle(gs,{x:(Math.random()-0.5)*22,y:0.5+Math.random()*2.5,z:-0.5-Math.random()*12,vx:(Math.random()-0.5)*0.55,vy:(Math.random()-0.5)*0.28,vz:(Math.random()-0.5)*0.38,life:2+Math.random()*4,maxLife:6,r:0.55,g:1,b:0.3,sz:0.1+Math.random()*0.09,type:"firefly"});
     }
-    // Campfire sparks (origin = campfire position -3.8, ~0.8, 4.0)
+    // Campfire sparks begin just above the fire.
     if(Math.random()<dt*6){
-      pushParticle(gs,{x:-3.8+(Math.random()-0.5)*0.4,y:0.8+Math.random()*0.3,z:4.0+(Math.random()-0.5)*0.4,vx:(Math.random()-0.5)*0.8,vy:1.5+Math.random()*2.5,vz:(Math.random()-0.5)*0.8,life:0.4+Math.random()*0.5,maxLife:0.9,r:1,g:0.45+Math.random()*0.4,b:0.05,sz:0.05+Math.random()*0.07,type:"spark"});
+      const fire=threeRef.current;
+      if(fire) pushParticle(gs,{x:fire.campfireX+(Math.random()-0.5)*0.4,y:fire.campfireY+0.8+Math.random()*0.3,z:fire.campfireZ+(Math.random()-0.5)*0.4,vx:(Math.random()-0.5)*0.8,vy:1.5+Math.random()*2.5,vz:(Math.random()-0.5)*0.8,life:0.4+Math.random()*0.5,maxLife:0.9,r:1,g:0.45+Math.random()*0.4,b:0.05,sz:0.05+Math.random()*0.07,type:"spark"});
     }
 
     for(let i=0;i<gs.particles.length;){
@@ -2018,7 +2042,7 @@ export default function App() {
         }
         p.vx *= 0.92;
         p.vz *= 0.92;
-        p.y = Math.max(0.02, Math.min(0.12, p.y + (Math.random()-0.5)*0.001));
+        p.y = Math.max(waterY+.02, Math.min(waterY+.12, p.y + (Math.random()-0.5)*0.001));
       }
       if(p.type==="pollen"){ p.vx+=Math.sin(gs.time*1.7+p.z*0.1)*0.012; }
       if(p.type==="firefly"){ p.vx+=Math.sin(gs.time*1.3+p.z*0.06)*0.018; p.vy+=Math.cos(gs.time+p.x*0.05)*0.012; }
@@ -2059,7 +2083,8 @@ export default function App() {
         bobberPos.current.y=castOriginRef.current.y*(1-ease)+scaledCastTarget.current.y*ease+Math.sin(p*Math.PI)*3.5*gs.chargeLevel;
         if(p>=1){
           gs.phase="fishing"; gs.bobberLanded=true;
-          gs.biteDelay=(5 + Math.random()*25)*(ownedItems.has("cozy_blanket")?0.8:1); gs.biteTimer=0;
+          castBaitRef.current=!shallows&&baitEnabled&&duels.bait>0;
+          gs.biteDelay=rollBiteDelay(ownedItems.has("cozy_blanket"),castBaitRef.current); gs.biteTimer=0;
           bobberPos.current.copy(scaledCastTarget.current);
           gs.slash={x:scaledCastTarget.current.x,z:scaledCastTarget.current.z,dir:Math.random()*Math.PI*2,life:0.22,maxLife:0.22};
           spawnSplash3D(scaledCastTarget.current.x,scaledCastTarget.current.z,16);
@@ -2068,9 +2093,9 @@ export default function App() {
         break;
       }
       case "fishing":
-        bobberPos.current.y=Math.sin(gs.time*2.1)*0.065;
+        bobberPos.current.y=waterY+Math.sin(gs.time*2.1)*0.065;
         if(Math.random()<dt*1.8){
-          pushParticle(gs,{x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
+          pushParticle(gs,{x:bobberPos.current.x+(Math.random()-0.5)*0.5,y:waterY+Math.random()*0.08,z:bobberPos.current.z+(Math.random()-0.5)*0.5,vx:(Math.random()-0.5)*0.18,vy:0.35+Math.random()*0.6,vz:(Math.random()-0.5)*0.18,life:0.7+Math.random()*0.7,maxLife:1.4,r:0.35,g:0.82,b:1,sz:0.055+Math.random()*0.08,type:"bubble"});
         }
         const timeUntilBite = gs.biteDelay - gs.biteTimer;
         if(timeUntilBite < 2.2 && Math.random() < dt*1.6){
@@ -2078,7 +2103,7 @@ export default function App() {
           const radius = 2.2 + Math.random()*3.2;
           const sx = bobberPos.current.x + Math.cos(angle)*radius;
           const sz = bobberPos.current.z + Math.sin(angle)*radius;
-          if(inPondXZ(sx,sz,0.3)){
+          if(lake?extraLakeAt(sx,sz)===lake:inPondXZ(sx,sz,0.3)){
             const willBite = Math.random() < 0.5 || timeUntilBite < 1.0;
             spawnFishTrail(sx,sz,bobberPos.current.x,bobberPos.current.z,willBite);
           }
@@ -2086,10 +2111,9 @@ export default function App() {
         gs.biteTimer+=dt;
         const biteProgress=Math.max(0,Math.min(1,gs.biteTimer/gs.biteDelay));
         if(biteProgressRef.current) biteProgressRef.current.style.transform=`scaleX(${biteProgress})`;
-        if(biteCountdownRef.current) biteCountdownRef.current.textContent=`${Math.max(0,Math.ceil(gs.biteDelay-gs.biteTimer))}s`;
         if(gs.biteTimer>=gs.biteDelay){ gs.phase="bite"; gs.biteWindow=0; audioRef.current?.playBite(); if(settings.vibration) navigator.vibrate?.(90); spawnSplash3D(bobberPos.current.x,bobberPos.current.z,12); gs.shakeAmt=9; setUiPhase("bite"); }
         if(biteBubbleRef.current&& !firstPersonMode && settings.bobberIndicator){
-          const pos=project3D(bobberScreenWorldRef.current.copy(bobberPos.current).setY(1.6),projectPointRef.current);
+          const pos=project3D(bobberScreenWorldRef.current.copy(bobberPos.current).setY(waterY+1.6),projectPointRef.current);
           biteBubbleRef.current.style.display="flex";
           biteBubbleRef.current.style.left=`${pos.x}px`;
           biteBubbleRef.current.style.top=`${pos.y-55}px`;
@@ -2097,82 +2121,38 @@ export default function App() {
         break;
       case "bite":
         gs.biteWindow+=dt;
-        bobberPos.current.y=-(Math.sin(gs.time*10)*0.16+0.13);
+        bobberPos.current.y=waterY-(Math.sin(gs.time*10)*0.16+0.13);
         const biteWindowLimit=(settings.fishingAssist?2.5:1.6)*(ownedItems.has("comfy_chair")?1.5:1);
-        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=(5+Math.random()*25)*(ownedItems.has("cozy_blanket")?0.8:1); addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); }
+        if(gs.biteWindow>biteWindowLimit){ gs.phase="fishing"; gs.biteTimer=0; gs.biteDelay=rollBiteDelay(ownedItems.has("cozy_blanket"),castBaitRef.current); addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow!","#ff7070"); audioRef.current?.playMiss(); setUiPhase("fishing"); }
         break;
-      case "reeling": {
-        const rar=gs.currentCreature?.rarity??"common";
-        const leftDrift=rar==="legendary"?0.44:rar==="rare"?0.36:0.28;
-        const regionSpeed=rar==="legendary"?0.10:rar==="rare"?0.12:0.14;
-        const holdNeeded=rar==="legendary"?2.4:rar==="rare"?1.9:1.5;
-        const stallLimit=rar==="legendary"?9:rar==="rare"?7:5;
-        const driftDelta=leftDrift*dt;
-        gs.reelMeter=Math.max(0,Math.min(1,gs.reelMeter-driftDelta));
-        reelMeterVisRef.current=Math.max(0,Math.min(1,reelMeterVisRef.current-driftDelta*0.82));
-        gs.reelTarget+=regionSpeed*dt*Math.sin(gs.time*1.7+1);
-        gs.reelTarget=Math.max(gs.reelTargetSize*0.5+0.02,Math.min(1-gs.reelTargetSize*0.5-0.02,gs.reelTarget));
-        reelTargetVisRef.current+=(gs.reelTarget-reelTargetVisRef.current)*Math.min(1,dt*2.2);
-        const inZone=Math.abs(reelMeterVisRef.current-reelTargetVisRef.current)<gs.reelTargetSize*0.5;
-        if(inZone){
-          gs.reelHoldTime+=dt;
-          gs.reelStallTime=0;
-        } else {
-          gs.reelHoldTime=Math.max(0,gs.reelHoldTime-dt*0.5);
-          gs.reelStallTime+=dt;
-        }
-        if(settings.holdToReel&&gs.mouseDown){
-          reelMeterVisRef.current=Math.min(1,reelMeterVisRef.current+0.18*dt);
-          gs.reelMeter=reelMeterVisRef.current;
-        }
-        if(reelMeterFillRef.current) reelMeterFillRef.current.style.left=`calc(${reelMeterVisRef.current*100}% - 8px)`;
-        if(reelTargetRef.current){
-          reelTargetRef.current.style.left=`${(reelTargetVisRef.current-gs.reelTargetSize*0.5)*100}%`;
-          reelTargetRef.current.style.width=`${gs.reelTargetSize*100}%`;
-        }
-        if(reelHoldFillRef.current) reelHoldFillRef.current.style.width=`${Math.min(1,gs.reelHoldTime/holdNeeded)*100}%`;
-        if(gs.reelHoldTime>=holdNeeded){ gs.phase="caught"; gs.creatureT+=0; audioRef.current?.playSuccess(); if(settings.vibration) navigator.vibrate?.([50,40,80]); if(gs.currentCreature?.rarity==="legendary") audioRef.current?.playLegendary(); setViewCreature(gs.currentCreature); setViewSize(gs.currentSizeCm); setUiPhase("caught"); }
-        else if(gs.reelStallTime>=stallLimit){
-          gs.phase="idle";
-          gs.bobberLanded=false;
-          gs.currentCreature=null;
-          gs.currentSizeCm=0;
-          gs.reelMeter=0.5;
-          gs.reelTarget=0.5;
-          gs.reelTargetSize=0.22;
-          gs.reelHoldTime=0;
-          gs.reelStallTime=0;
-          addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Too slow! Fish got away","#ff7070");
-          audioRef.current?.playMiss();
-          setUiPhase("idle");
-        }
-        break;
-      }
       case "caught": gs.creatureT+=dt; break;
       case "snapping":
         gs.flashAlpha=Math.min(1,gs.flashAlpha+dt*8);
-        if(gs.flashAlpha>=0.9&&!gs.snapTriggered){ gs.snapTriggered=true; const url=capturePhoto(gs.currentCreature!,gs.currentSizeCm); setPhotoData({url,creature:gs.currentCreature!,sizeCm:gs.currentSizeCm,rotation:(Math.random()-0.5)*6}); gs.phase="developing"; gs.bobberLanded=false; setUiPhase("developing"); }
+        if(gs.flashAlpha>=0.9&&!gs.snapTriggered){ gs.snapTriggered=true; const url=capturePhoto(gs.currentCreature!); setPhotoData({url,creature:gs.currentCreature!,sizeCm:gs.currentSizeCm,rotation:(Math.random()-0.5)*6}); gs.phase="developing"; gs.bobberLanded=false; setUiPhase("developing"); }
         break;
     }
 
     if(flashRef.current) flashRef.current.style.opacity=String(gs.flashAlpha);
     if(gs.phase!=="bite"&&biteBubbleRef.current) biteBubbleRef.current.style.display="none";
     if(gs.phase!=="fishing"&&biteProgressRef.current) biteProgressRef.current.style.transform="scaleX(0)";
-  },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,settings.fishingAssist,settings.bobberIndicator,settings.holdToReel,settings.vibration,settings.defaultCastStrength,firstPersonMode]);
+  },[spawnSplash3D,addFloatText,capturePhoto,project3D,getScaledTarget,ownedItems,baitEnabled,shallows,duels.bait,settings.fishingAssist,settings.bobberIndicator,settings.vibration,settings.defaultCastStrength,firstPersonMode,updateTrail]);
 
   // ── render3D ─────────────────────────────────────────────
+  const discLocalPosition=new THREE.Vector3();
   const render3D=useCallback((dt:number)=>{
     const sc=threeRef.current; if(!sc) return;
     const gs=gsRef.current,t=gs.time;
-    const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,godRays,lilyPads,starMat,grassMesh,grassMaxCount,grassWindTime,treeWindTime,waterMesh,waterUniforms,foamMesh,ambientLight,sun,hemiLight,canopyMaterials,fireOuter,fireInner,campLight,lanternLight,tentLight,tentGlow,fishShadows,charGroup,charShadow,skyUniforms,sunDisc,sunGlow,moonDisc,moonGlow,cloudMaterials}=sc;
+    const{renderer,scene,camera,controls,bobberGroup,fishLine,lineGeo,arcLine,arcGeo,aimDot,rippleRings,pPos,pCol,pSz,pGeo,pSys,mistMeshes,godRays,lilyPads,starMat,grassMesh,grassMaxCount,grassWindTime,treeWindTime,waterMesh,waterUniforms,foamMesh,ambientLight,sun,hemiLight,canopyMaterials,fireOuter,fireInner,campLight,lanternLight,tentLight,tentGlow,fishShadows,charGroup,charShadow,skyUniforms,cloudMaterials,sunDisc,moonDisc}=sc;
 
     // ── Character lerp to CHAR_POS ───────────────────────────────
-    charLerpRef.current.lerp(CHAR_POS,0.08);
+    charLerpRef.current.lerp(CHAR_POS,1-Math.exp(-dt*12));
     charGroup.visible=!firstPersonMode;
     charShadow.visible=!firstPersonMode;
+    sc.leafGlider.visible=travelRef.current.mode==="glide";
+    sc.rod.visible=travelRef.current.mode!=="glide"&&travelRef.current.mode!=="climb";
 
     const walkDir=renderWalkDirRef.current.set(moveVelRef.current.x,0,moveVelRef.current.z);
-    if(walkDir.lengthSq()>0.0001){
+    if(walkDir.lengthSq()>0.0001&&travelRef.current.mode!=="glide"){
       const targetYaw=Math.atan2(walkDir.x,walkDir.z);
       charFacingYawRef.current=THREE.MathUtils.lerp(charFacingYawRef.current,targetYaw,0.18);
     } else if(moveTargetActiveRef.current){
@@ -2225,6 +2205,8 @@ export default function App() {
     // ── Continuous day/night palette ─────────────────────────────
     const dnt=(dayTimeRef.current+gs.time/1200)%1;
     const ds=getDayState(dnt);
+    const waterY=activeLakeRef.current?.y??0;
+    sc.trail.tick(t,ds.waterCol,ds.lantern,trailProgressRef.current.collected);
     dayFxRef.current.pollen=ds.pollen;
     dayFxRef.current.fireflies=ds.fireflies;
     charShadow.scale.set(0.88+ds.shadowRadius*0.08,0.88+ds.shadowRadius*0.08,0.55);
@@ -2241,18 +2223,9 @@ export default function App() {
     skyUniforms.uSunGlow.value=ds.sunDisc;
     skyUniforms.uMoonDirection.value.set(ds.moonX,ds.moonY,ds.moonZ).normalize();
     skyUniforms.uMoonGlow.value=ds.moonDisc;
-    sunDisc.position.copy(skyUniforms.uSunDirection.value).multiplyScalar(145);
-    sunGlow.position.copy(sunDisc.position);
-    moonDisc.position.copy(skyUniforms.uMoonDirection.value).multiplyScalar(145);
-    moonGlow.position.copy(moonDisc.position);
-    sunDisc.visible=ds.sunDisc>0.01;
-    sunGlow.visible=ds.sunDisc>0.01;
-    moonDisc.visible=ds.moonDisc>0.01;
-    moonGlow.visible=ds.moonDisc>0.01;
-    (sunDisc.material as THREE.MeshBasicMaterial).color.setHex(ds.sunCol);
-    (sunGlow.material as THREE.MeshBasicMaterial).color.setHex(ds.sunCol);
-    (sunGlow.material as THREE.MeshBasicMaterial).opacity=0.16*ds.sunDisc;
-    (moonGlow.material as THREE.MeshBasicMaterial).opacity=0.09*ds.moonDisc;
+    (sunDisc.material as THREE.SpriteMaterial).color.setHex(ds.sunCol);
+    (sunDisc.material as THREE.SpriteMaterial).opacity=ds.sunDisc;
+    (moonDisc.material as THREE.SpriteMaterial).opacity=ds.moonDisc;
     cloudMaterials.forEach(material=>{
       material.opacity=ds.clouds*0.65;
       material.color.setHex(ds.sunCol).lerp(CLOUD_NEUTRAL,0.58);
@@ -2309,7 +2282,7 @@ export default function App() {
     });
 
     // Bobber
-    const showBobber=["casting","fishing","bite","reeling"].includes(gs.phase);
+    const showBobber=["casting","fishing","bite","challenge"].includes(gs.phase);
     bobberGroup.visible=showBobber;
     if(showBobber){ bobberGroup.position.copy(bobberPos.current); bobberGroup.rotation.y=t*1.2; }
 
@@ -2336,7 +2309,7 @@ export default function App() {
       const sc2=scaledCastTarget.current;
       const arcH=3.5*gs.chargeLevel;
       const midX=(ROD_TIP.x+sc2.x)*0.5;
-      const midY=Math.max(ROD_TIP.y,0)+arcH+0.5;
+      const midY=Math.max(ROD_TIP.y,waterY)+arcH+0.5;
       const midZ=(ROD_TIP.z+sc2.z)*0.5;
       const positions=arcGeo.attributes.position as THREE.BufferAttribute;
       const distances=arcGeo.attributes.lineDistance as THREE.BufferAttribute;
@@ -2352,7 +2325,7 @@ export default function App() {
       }
       positions.needsUpdate=true;
       distances.needsUpdate=true;
-      aimDot.position.set(sc2.x,0.05,sc2.z);
+      aimDot.position.set(sc2.x,waterY+0.05,sc2.z);
       (aimDot.material as THREE.MeshBasicMaterial).opacity=0.35+gs.chargeLevel*0.5;
     }
 
@@ -2368,7 +2341,7 @@ export default function App() {
         const s=0.3+ph*(rippleBurst?5.8:4.5);
         ring.scale.set(s,s,s);
         (ring.material as THREE.MeshBasicMaterial).opacity=(1-ph)*(rippleBurst?0.46:0.14)*ds.foam;
-        ring.position.set(bobberPos.current.x,0.01,bobberPos.current.z);
+        ring.position.set(bobberPos.current.x,waterY+0.01,bobberPos.current.z);
       }
     });
 
@@ -2378,8 +2351,8 @@ export default function App() {
       const progress=1-slash.life/slash.maxLife;
       const length=0.9 + progress*0.3;
       const positions=(splashSlashObj.geometry as THREE.BufferGeometry).attributes.position as THREE.BufferAttribute;
-      positions.setXYZ(0,slash.x,0.05,slash.z);
-      positions.setXYZ(1,slash.x+Math.cos(slash.dir)*length,0.05,slash.z+Math.sin(slash.dir)*length);
+      positions.setXYZ(0,slash.x,waterY+0.05,slash.z);
+      positions.setXYZ(1,slash.x+Math.cos(slash.dir)*length,waterY+0.05,slash.z+Math.sin(slash.dir)*length);
       positions.needsUpdate=true;
       (splashSlashObj.material as THREE.LineBasicMaterial).opacity = Math.max(0,1 - progress*1.4);
       splashSlashObj.visible=true;
@@ -2418,12 +2391,42 @@ export default function App() {
       camera.rotation.set(fpLookPitchRef.current, fpLookYawRef.current, 0);
       camera.position.add(firstPersonOffsetRef.current.set(0,0,-0.08).applyEuler(camera.rotation));
     } else {
+      camera.position.copy(controls.target).add(orbitOffsetRef.current);
       // Camera shake
       if(gs.shakeAmt>0.5){ camera.position.x+=((Math.random()-0.5)*gs.shakeAmt*0.018); camera.position.z+=((Math.random()-0.5)*gs.shakeAmt*0.018); }
       cameraFollowTargetRef.current.set(charLerpRef.current.x,charLerpRef.current.y+1.0,charLerpRef.current.z);
-      controls.target.lerp(cameraFollowTargetRef.current,Math.min(1,dt*3.5));
+      orbitTargetDeltaRef.current.subVectors(cameraFollowTargetRef.current,controls.target).multiplyScalar(Math.min(1,dt*6));
+      controls.target.add(orbitTargetDeltaRef.current);
+      camera.position.add(orbitTargetDeltaRef.current);
       controls.update();
+      orbitOffsetRef.current.subVectors(camera.position,controls.target);
+      const eye=unobstructedEyeRef.current.copy(camera.position);
+      const ray=cameraRayRef.current, len=orbitOffsetRef.current.length();
+      ray.set(controls.target,cameraSampleRef.current.copy(orbitOffsetRef.current).normalize());ray.far=len;
+      let room=len;
+      for(let s=.75;s<len;s+=.43){
+        const p=cameraSampleRef.current.copy(ray.ray.direction).multiplyScalar(s).add(controls.target);
+        if(p.y<getTerrainHeight(p.x,p.z)+.33){room=s-.22;break;}
+      }
+      const obstruction=ray.intersectObjects(sc.cameraOccluders,true)[0];
+      if(obstruction)room=Math.min(room,obstruction.distance-.31);
+      camera.position.copy(controls.target).addScaledVector(ray.ray.direction,Math.max(controls.minDistance,room));
+      camera.lookAt(controls.target);
     }
+
+    const discDistance=6;
+    const discHalfHeight=discDistance*Math.tan(THREE.MathUtils.degToRad(camera.fov/2));
+    const placeDisc=(screenX:number,screenY:number,disc:THREE.Sprite)=>{
+      camera.updateMatrixWorld(true);
+      discLocalPosition.set(
+        (screenX/50-1)*discHalfHeight*camera.aspect,
+        (1-screenY/50)*discHalfHeight,
+        -discDistance,
+      );
+      disc.position.copy(discLocalPosition).applyMatrix4(camera.matrixWorld);
+    };
+    placeDisc(50+34*Math.sin(2*Math.PI*(dnt-0.5)),15+2*Math.sin(2*Math.PI*(dnt-0.25)),sunDisc);
+    placeDisc(50+34*Math.sin(2*Math.PI*(dnt-0.82)),15,moonDisc);
 
     if(compassDialRef.current){
       const cameraDirection=cameraDirRef.current;
@@ -2448,41 +2451,124 @@ export default function App() {
   // ── Input ─────────────────────────────────────────────────
   const getRawRayHit=useCallback((e:PointerEvent|ReactPointerEvent)=>{
     const sc=threeRef.current; if(!sc) return null;
-    const{renderer,camera,raycaster,castPlane,waterMesh}=sc;
+    const{renderer,camera,raycaster,terrMesh,waterMesh,trail}=sc;
     const rect=renderer.domElement.getBoundingClientRect();
     const mx = firstPersonMode ? 0 : ((e.clientX-rect.left)/rect.width)*2-1;
     const my = firstPersonMode ? 0 : -((e.clientY-rect.top)/rect.height)*2+1;
     raycaster.setFromCamera(new THREE.Vector2(mx,my),camera);
-    const hit=new THREE.Vector3();
-    if(raycaster.ray.intersectPlane(castPlane,hit)){
-      hit.y=0;
-      return hit;
-    }
-    if(waterMesh){
-      const waterHits=raycaster.intersectObject(waterMesh, true);
-      if(waterHits.length>0){
-        const p=waterHits[0].point;
-        return new THREE.Vector3(p.x,0,p.z);
-      }
-    }
-    return null;
+    const intersections=raycaster.intersectObjects([waterMesh,terrMesh,...trail.pools],false);
+    return intersections[0]?.point??null;
   },[firstPersonMode]);
 
   const getRayHit=useCallback((e:PointerEvent|ReactPointerEvent)=>{
     const hit=getRawRayHit(e); if(!hit) return null;
-    const clamped=clampToWater(hit.x,hit.z);
+    const lake=activeLakeRef.current;
+    const clamped=lake?clampExtraWater(hit.x,hit.z,lake):clampToWater(hit.x,hit.z);
     hit.x=clamped.x;
     hit.z=clamped.z;
     return hit;
   },[getRawRayHit]);
 
+  const hookFish=useCallback(()=>{
+    const gs=gsRef.current;
+    if(gs.phase!=="bite"||gamePausedRef.current) return;
+    const baited=castBaitRef.current;
+    const creature=activeLakeRef.current===SUMMIT_LAKE&&!shallows?pickSummitCreature():pickCreature(ownedItems.has("lucky_lure"),ownedItems.has("ancient_rod"),baited,shallows);
+    if(creature.rarity==="legendary"){
+      arenaReturnRef.current=CHAR_POS.clone();
+      // Cancel any in-progress walking so the angler does not coast away on return.
+      moveTargetActiveRef.current=false;
+      moveVelRef.current.set(0,0,0);
+      sprintRef.current=false;
+    }
+    const gameId=chooseGame(creature,duels.lastGames);
+    const gear=creature.rarity==="common"?[]:SHOP_ITEMS.filter(item=>ownedItems.has(item.id));
+    const riskItem=gear.length ? gear[Math.floor(Math.random()*gear.length)].id : undefined;
+    const reclaim=Object.keys(duels.stolenItems).filter(item=>duels.stolenItems[item]===creature.id);
+    gs.phase="challenge"; gs.currentCreature=creature; gs.currentSizeCm=rollCreatureSize(creature);
+    gs.mouseDown=false;
+    gs.shakeAmt=0;
+    clearMovementInputs();
+    if(biteBubbleRef.current) biteBubbleRef.current.style.display="none";
+    audioRef.current?.playDuel("vs",creature.rarity);
+    const nextProgress={...duels,lastGames:{...duels.lastGames,[creature.id]:gameId}};
+    setDuels(nextProgress);
+    if(saveSnapshotRef.current.settings.autoSave) saveGame({...saveSnapshotRef.current,duels:nextProgress});
+    setDuel({creature,gameId,baited,riskItem,reclaim});
+    setUiPhase("challenge");
+  },[ownedItems,duels,shallows,clearMovementInputs,saveGame]);
+
+  const buySupply=(supply:"bait"|AdvantageId)=>{
+    const next=buySupplies(saveSnapshotRef.current,supply);
+    if(!next) return;
+    saveSnapshotRef.current=next;
+    setFishCoins(next.fishCoins);
+    setDuels(next.duels);
+    if(next.settings.autoSave) saveGame(next);
+  };
+
+  const activateAdvantage=(id:AdvantageId)=>{
+    if(!duel) return false;
+    const next=spendAdvantage(saveSnapshotRef.current,id,duel.gameId);
+    if(!next) return false;
+    saveSnapshotRef.current=next;
+    setDuels(next.duels);
+    if(next.settings.autoSave) saveGame(next);
+    return true;
+  };
+
+  const resolveChallenge=useCallback((outcome:Outcome)=>{
+    if(!duel) return;
+    const next=settleDuel(saveSnapshotRef.current,duel,outcome);
+    setDuels(next.duels);
+    if(next.duels.bait===0) setBaitEnabled(false);
+    setFishCoins(next.fishCoins);
+    setOwnedItems(new Set(next.ownedItems));
+    if(next.settings.autoSave) saveGame(next);
+    if(outcome==="win"){
+      audioRef.current?.playDuel("win",duel.creature.rarity);
+      if(next.settings.vibration) navigator.vibrate?.([50,40,80]);
+    } else if(outcome==="loss"){
+      audioRef.current?.playDuel("lose");
+      if(duel.riskItem&&next.duels.stolenItems[duel.riskItem]===duel.creature.id) audioRef.current?.playDuel("steal");
+    }
+  },[duel,saveGame]);
+
+  const playArenaImpact=useCallback(()=>audioRef.current?.playDuel("impact"),[]);
+
+  const returnFromChallenge=useCallback((outcome:Outcome)=>{
+    const gs=gsRef.current;
+    if(gs.phase!=="challenge") return;
+    if(arenaReturnRef.current){
+      CHAR_POS.copy(arenaReturnRef.current);
+      arenaReturnRef.current=null;
+    }
+    gs.bobberLanded=false;
+    gs.creatureT=0;
+    gs.phase=outcome==="win"?"caught":"idle";
+    if(outcome==="win"){
+      setViewCreature(gs.currentCreature);
+      setViewSize(gs.currentSizeCm);
+    } else {
+      gs.currentCreature=null;
+      gs.currentSizeCm=0;
+    }
+    setDuel(null);
+    setUiPhase(gs.phase);
+    requestAnimationFrame(()=>{
+      if(outcome==="win") rootRef.current?.querySelector<HTMLButtonElement>(".sp-snap-btn")?.focus();
+      else rootRef.current?.focus();
+    });
+  },[]);
+
   const handlePointerDown=useCallback((e:ReactPointerEvent)=>{
     const target=e.target;
-    const clickedReelUI=target instanceof HTMLElement&&Boolean(target.closest(".sp-reel-wrap"));
     const clickedGameControl=target instanceof HTMLElement&&Boolean(
       target.closest("button,input,select,textarea,a,[role='button'],.sp-hud-box,.sp-sleep-overlay,.sp-overlay,.sp-journal"),
     );
-    if(clickedGameControl&&!(gsRef.current.phase==="reeling"&&clickedReelUI)) return;
+    if(clickedGameControl||gamePausedRef.current) return;
+    if(e.pointerType==="touch") return;
+    if(e.button===0&&gsRef.current.phase==="bite"){ hookFish(); return; }
     rootRef.current?.focus();
     const isGameArea = containerRef.current?.contains(e.target as Node);
     if (isGameArea){
@@ -2516,24 +2602,6 @@ export default function App() {
     if(e.button!==0) return;
     initAudio();
     const gs=gsRef.current; gs.mouseDown=true;
-    if(gs.phase==="reeling" && (containerRef.current?.contains(e.target as Node) || clickedReelUI)){
-      const clickBoost=gs.currentCreature?.rarity==="legendary"?0.14:gs.currentCreature?.rarity==="rare"?0.12:0.10;
-      gs.reelMeter=Math.min(1,gs.reelMeter+clickBoost);
-      reelMeterVisRef.current=Math.min(1,reelMeterVisRef.current+clickBoost*0.95);
-    }
-    if(gs.phase==="fishing"){
-      gs.phase="idle";
-      gs.bobberLanded=false;
-      gs.biteTimer=0;
-      gs.reelMeter=0.5;
-      gs.reelTarget=0.5;
-      gs.reelTargetSize=0.22;
-      setUiPhase("idle");
-      addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Cast canceled","#ff7070");
-      audioRef.current?.playMiss();
-      return;
-    }
-
     if(gs.phase==="idle"){
       const sc=threeRef.current;
       if(sc){
@@ -2542,6 +2610,12 @@ export default function App() {
         const my=firstPersonMode ? 0 : -((e.clientY-rect.top)/rect.height)*2+1;
         const screenPos=new THREE.Vector2(mx,my);
         sc.raycaster.setFromCamera(screenPos,sc.camera);
+        const visitorHit=sc.raycaster.intersectObjects(sc.trail.models,true)[0];
+        if(visitorHit&&visitorRef.current){
+          let actor:THREE.Object3D|null=visitorHit.object;
+          while(actor&&actor.parent!==sc.trail.group)actor=actor.parent;
+          if(actor===sc.trail.models[VISITORS.indexOf(visitorRef.current)]){greet(visitorRef.current);return;}
+        }
 
         if(sc.tentG){
           const tentHits=sc.raycaster.intersectObjects(sc.tentG.children, true);
@@ -2562,8 +2636,15 @@ export default function App() {
       }
 
       const rawHit=getRawRayHit(e);
-      if(!rawHit) return;
-      if(inPondXZ(rawHit.x,rawHit.z) && !isDockArea(rawHit.x,rawHit.z)){
+      if(!rawHit){
+        addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Choose a visible spot to walk or cast","#f0d080");
+        return;
+      }
+      const lake=extraLakeAt(rawHit.x,rawHit.z);
+      const canCast=travelRef.current.mode==="walk"&&Math.hypot(rawHit.x-CHAR_POS.x,rawHit.z-CHAR_POS.z)<17;
+      if(canCast&&(lake||inPondXZ(rawHit.x,rawHit.z)&&!isDockArea(rawHit.x,rawHit.z))){
+        activeLakeRef.current=lake;
+        moveTargetActiveRef.current=false;waypointsRef.current=[];
         const hit=getRayHit(e);
         if(!hit) return;
         castTarget.current.copy(hit);
@@ -2572,29 +2653,28 @@ export default function App() {
         setUiPhase("charging");
       } else {
         const dx=rawHit.x-(-7.2), dz=rawHit.z-3.0;
-        if(Math.sqrt(dx*dx+dz*dz)<2.5){
+        if(Math.sqrt(dx*dx+dz*dz)<4.2){
           if(isNearTent()) setShowSleepMenu(true);
           else addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Walk closer to the tent","#f0d080");
-        } else if(isShoreArea(rawHit.x,rawHit.z,0.35) || isDockArea(rawHit.x,rawHit.z,0.35)){
-          const clamped=clampToShore(rawHit.x,rawHit.z);
-          charTargetRef.current.set(clamped.x,0.32,clamped.z);
-          moveTargetActiveRef.current=true;
-        } else {
-          addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Click reachable shore to walk","#f0d080");
+        } else if(travelRef.current.mode==="walk"){
+          const clamped=clampToMap(rawHit.x,rawHit.z);
+          const dest:Point=[clamped.x,clamped.z];
+          const from:Point=[CHAR_POS.x,CHAR_POS.z];
+          if(onLand(...dest,0)&&!extraLakeAt(...dest,-.045)&&clearGround(sc,dest[0],dest[1],getTerrainHeight(...dest))){
+            const path=findWalkPath(from,dest,(a,b)=>canGroundStep(sc,a,b));
+            const step=path.shift();
+            if(step){
+              waypointsRef.current=path;
+              charTargetRef.current.set(step[0],getTerrainHeight(...step),step[1]);
+              moveTargetActiveRef.current=true;
+              return;
+            }
+          }
+          addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Try the trail or a marked climbing face","#f0d080");
         }
       }
     }
-    if(gs.phase==="bite"){
-      const caught=pickCreature(ownedItems.has("lucky_lure"),ownedItems.has("ancient_rod"));
-      gs.phase="reeling"; gs.currentCreature=caught; gs.currentSizeCm=rollCreatureSize(caught);
-      // rarity difficulty: common=easy, rare=hard, legendary=brutal
-      const netBonus=ownedItems.has("bigger_net")?0.05:0;
-      const zoneSize=(caught.rarity==="legendary"?0.10:caught.rarity==="rare"?0.15:0.24)+netBonus+(settings.fishingAssist?0.08:0);
-      gs.reelMeter=0.5; gs.reelTarget=0.22+Math.random()*0.56; gs.reelTargetSize=zoneSize; gs.reelHoldTime=0; gs.reelStallTime=0;
-      reelMeterVisRef.current=0.5; reelTargetVisRef.current=gs.reelTarget;
-      audioRef.current?.playReel(); setUiPhase("reeling");
-    }
-  },[initAudio,getRayHit,ownedItems,firstPersonMode,showTitleScreen,journalOpen,showStore,showSettings,uiPhase,addFloatText]);
+  },[initAudio,getRawRayHit,getRayHit,firstPersonMode,showTitleScreen,journalOpen,showStore,showSettings,uiPhase,addFloatText,hookFish,greet]);
 
   const handlePointerMove=useCallback((e:ReactPointerEvent)=>{
     const gs=gsRef.current;
@@ -2632,17 +2712,24 @@ export default function App() {
 
   const startFacingCast=useCallback(()=>{
     const gs=gsRef.current;
-    if(gamePausedRef.current||gs.phase!=="idle") return;
+    if(gamePausedRef.current||gs.phase!=="idle"||travelRef.current.mode!=="walk") return;
+    const lake=nearLake(CHAR_POS.x,CHAR_POS.z);
+    if(CHAR_POS.x>10&&!lake){
+      addFloatText(CHAR_POS.x,CHAR_POS.y+2.5,CHAR_POS.z,"Cast from a pond or lake shore","#f0d080");
+      return;
+    }
+    activeLakeRef.current=lake;
+    moveTargetActiveRef.current=false;waypointsRef.current=[];
     initAudio();
     gs.mouseDown=true;
     const facing=charFacingYawRef.current;
-    castTarget.current.set(CHAR_POS.x+Math.sin(facing)*8,0,CHAR_POS.z+Math.cos(facing)*8);
+    castTarget.current.set(lake?lake.x:CHAR_POS.x+Math.sin(facing)*8,lake?.y??0,lake?lake.z:CHAR_POS.z+Math.cos(facing)*8);
     scaledCastTarget.current.copy(castTarget.current);
     gs.phase="charging";
     gs.chargeLevel=0;
     gs.chargeStartTime=gs.time;
     setUiPhase("charging");
-  },[initAudio]);
+  },[initAudio,addFloatText]);
 
   const handleTouchPadDown=useCallback((e:ReactPointerEvent<HTMLDivElement>)=>{
     if(e.pointerType==="mouse") return;
@@ -2731,7 +2818,7 @@ export default function App() {
     const onWindowKeyDown=(e:KeyboardEvent)=>{
       const gs=gsRef.current;
       if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement) return;
-      if(showTitleScreen) return;
+      if(showTitleScreen||gs.phase==="challenge"||visitor) return;
 
       const key=e.key.toLowerCase();
       const code=e.code;
@@ -2743,6 +2830,13 @@ export default function App() {
 
       if(e.key==="j"||e.key==="J"){ setJournalOpen(open=>!open); return; }
       if(e.key==="b"||e.key==="B"){ setShowStore(open=>!open); return; }
+      if(e.key==="Escape"&&gs.phase==="fishing"){
+        e.preventDefault();
+        gs.phase="idle";gs.bobberLanded=false;gs.biteTimer=0;setUiPhase("idle");
+        addFloatText(CHAR_POS.x,CHAR_POS.y+3,CHAR_POS.z,"Cast canceled","#ff7070");
+        audioRef.current?.playMiss();
+        return;
+      }
       if(e.key==="Escape"){ 
         if(showSettings || showStore || showSleepMenu || journalOpen){
           if(showSettings) closeSettings();
@@ -2756,9 +2850,15 @@ export default function App() {
         return; 
       }
       if(e.key==="h"||e.key==="H"){ setHudVisible(visible=>!visible); return; }
+      if(key==="f"&&!e.repeat&&!gamePausedRef.current){e.preventDefault();startTravel();return;}
+      if(key==="e"&&!e.repeat&&visitorRef.current&&!gamePausedRef.current){e.preventDefault();greet(visitorRef.current);return;}
+      if(key==="e"&&!e.repeat&&gs.phase==="idle"&&!gamePausedRef.current&&isNearTent()){
+        e.preventDefault(); clearMovementInputs(); setShowSleepMenu(true); return;
+      }
       if(e.key==="F2"){ e.preventDefault(); const canvas=threeRef.current?.renderer.domElement; if(canvas){ const link=document.createElement("a"); link.download=`film-n-fish-${Date.now()}.png`; link.href=canvas.toDataURL("image/png"); link.click(); } return; }
       if(e.key==="Shift"){ sprintRef.current=true; return; }
-      if(e.key===" "&&gs.phase==="idle"){ e.preventDefault(); startFacingCast(); return; }
+      if(e.key===" "&&!e.repeat&&gs.phase==="bite"&&!gamePausedRef.current){ e.preventDefault(); hookFish(); return; }
+      if(e.key===" "&&gs.phase==="idle"&&!(e.target instanceof HTMLButtonElement)){ e.preventDefault(); startFacingCast(); return; }
       const canMoveInput=gs.phase==="idle"||gs.phase==="charging"||gs.phase==="casting"||gs.phase==="fishing"||gs.phase==="bite";
       if(!canMoveInput) return;
       if(key==="w"||code==="KeyW") moveKeysRef.current.forward=true;
@@ -2769,6 +2869,7 @@ export default function App() {
     const onWindowKeyUp=(e:KeyboardEvent)=>{
       const key=e.key.toLowerCase();
       const code=e.code;
+      if(key==="f"){travelRef.current.held=false;return;}
       if(e.key==="Shift"){ sprintRef.current=false; return; }
       if(e.key===" "&&gsRef.current.phase==="charging"){ e.preventDefault(); releaseChargingCast(); return; }
       if(key==="w"||code==="KeyW") moveKeysRef.current.forward=false;
@@ -2783,12 +2884,18 @@ export default function App() {
       document.removeEventListener("keydown", onWindowKeyDown);
       document.removeEventListener("keyup", onWindowKeyUp);
     };
-  },[clearMovementInputs,initAudio,getScaledTarget,releaseChargingCast,startFacingCast,closeSettings,showTitleScreen,showSettings,showStore,showSleepMenu,journalOpen]);
+  },[clearMovementInputs,initAudio,getScaledTarget,releaseChargingCast,startFacingCast,closeSettings,showTitleScreen,showSettings,showStore,showSleepMenu,journalOpen,hookFish,visitor,startTravel,greet,addFloatText]);
+
+  useEffect(()=>{
+    const release=()=>{clearMovementInputs();sprintRef.current=false;};
+    window.addEventListener("blur",release);
+    return ()=>window.removeEventListener("blur",release);
+  },[clearMovementInputs]);
 
   // Exit pointer lock and restore the cursor when overlays or title UI are active
   useEffect(()=>{
     const canvas=threeRef.current?.renderer.domElement;
-    const shouldExitPointerLock=showTitleScreen || journalOpen || showStore || showSettings || uiPhase==="reeling" || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
+    const shouldExitPointerLock=showTitleScreen || journalOpen || showStore || showSettings || visitor || uiPhase==="challenge" || uiPhase==="caught" || uiPhase==="snapping" || uiPhase==="developing";
     if(shouldExitPointerLock){
       fpPointerLockedRef.current=false;
       fpLookActiveRef.current=false;
@@ -2797,7 +2904,7 @@ export default function App() {
       document.body.style.cursor="";
       if(document.pointerLockElement===canvas){ document.exitPointerLock?.(); }
     }
-  },[showTitleScreen,journalOpen,showStore,showSettings,uiPhase]);
+  },[showTitleScreen,journalOpen,showStore,showSettings,uiPhase,visitor]);
 
   const handleSnap=useCallback(()=>{
     const gs=gsRef.current; if(gs.phase !== "caught") return;
@@ -2808,13 +2915,12 @@ export default function App() {
   const handleRelease=useCallback(()=>{
     const gs=gsRef.current;
     if(gs.phase !== "caught") return;
-    const earned = gs.currentCreature ? FISH_VALUE[gs.currentCreature.rarity] : 0;
+    const earned = gs.currentCreature ? fishValue(gs.currentCreature) : 0;
     if(earned){
       setFishCoins(prev=>prev+earned);
       addFloatText(CHAR_POS.x,CHAR_POS.y+3.5,CHAR_POS.z,`+${earned}🪙`,RC[gs.currentCreature!.rarity]);
     }
     gs.phase="idle"; gs.currentCreature=null; gs.currentSizeCm=0; gs.bobberLanded=false;
-    gs.reelMeter=0.5; gs.reelTarget=0.5; gs.reelTargetSize=0.22; gs.reelHoldTime=0;
     setViewCreature(null); setViewSize(0); setUiPhase("idle");
     addFloatText(CHAR_POS.x,CHAR_POS.y+3.0,CHAR_POS.z,"Released","#8fd2ff");
     audioRef.current?.playMiss();
@@ -2824,7 +2930,7 @@ export default function App() {
     if(!photoData) return;
     const gs=gsRef.current;
     setPhotos(prev=>[{creature:photoData.creature,sizeCm:photoData.sizeCm,photoUrl:photoData.url,id:Date.now(),slot:null,stickers:[]}, ...prev]);
-    const earned=FISH_VALUE[photoData.creature.rarity];
+    const earned=fishValue(photoData.creature);
     setFishCoins(prev=>prev+earned);
     addFloatText(CHAR_POS.x,CHAR_POS.y+3.5,CHAR_POS.z,`+${earned}🪙`,RC[photoData.creature.rarity]);
     gs.phase="idle"; gs.currentCreature=null; gs.bobberLanded=false;
@@ -2844,27 +2950,34 @@ export default function App() {
       setPhotos(result.game.photos);
       setFishCoins(result.game.fishCoins);
       setOwnedItems(new Set(result.game.ownedItems));
+      setDuels(result.game.duels);
+      const trail=result.game.trail??EMPTY_TRAIL;
+      updateTrail(trail);
+      travelRef.current.stamina=featherCapacity(trail);
       setSettings(result.game.settings);
       setFirstPersonMode(result.game.settings.firstPerson);
     }
-    if(result.status==="invalid"||result.status==="unavailable"){
-      skipFirstInvalidAutosaveRef.current=true;
-    }
     if(result.message) setSaveNotice(result.message);
     setHasLoadedSave(true);
-  },[]);
+  },[updateTrail]);
 
   useEffect(()=>{
     if(!hasLoadedSave||!settings.autoSave) return;
     const timer=window.setTimeout(()=>{
-      if(skipFirstInvalidAutosaveRef.current){
-        skipFirstInvalidAutosaveRef.current=false;
+      if(skipFirstAutosaveRef.current){
+        skipFirstAutosaveRef.current=false;
         return;
       }
       saveGame();
     },700);
     return ()=>window.clearTimeout(timer);
-  },[hasLoadedSave,settings.autoSave,photos,fishCoins,ownedItems,settings,saveGame]);
+  },[hasLoadedSave,settings.autoSave,photos,fishCoins,ownedItems,settings,duels,trailProgress,saveGame]);
+
+  useEffect(()=>{
+    if(!saveNotice) return;
+    const timer=window.setTimeout(()=>setSaveNotice(""),2600);
+    return ()=>window.clearTimeout(timer);
+  },[saveNotice]);
 
   useEffect(()=>{
     if(audioRef.current) audioRef.current.setVolumes({master:settings.master,music:settings.music,sfx:settings.sfx,ambience:settings.ambience,muted:settings.muted});
@@ -2882,6 +2995,7 @@ export default function App() {
     const container=containerRef.current; if(!container) return;
     const sc=buildScene(container);
     threeRef.current=sc;
+    orbitOffsetRef.current.subVectors(sc.camera.position,sc.controls.target);
     const resize=()=>applyRendererSettings(sc,settingsRef.current);
     resize();
     window.addEventListener("resize",resize);
@@ -2893,13 +3007,13 @@ export default function App() {
       if(gamePausedRef.current||document.hidden){
         accumulator=0;
       } else {
-        accumulator+=elapsed;
+        accumulator+=Math.min(elapsed,.12);
         while(accumulator>=fixedStep){
           updateGameRef.current(fixedStep);
           accumulator-=fixedStep;
         }
       }
-      render3DRef.current(Math.min(elapsed,0.1));
+      if(gsRef.current.phase!=="challenge") render3DRef.current(Math.min(elapsed,0.1));
       animRef.current=requestAnimationFrame(loop);
     };
     lastTRef.current=performance.now();
@@ -2993,7 +3107,7 @@ export default function App() {
         <div className="sp-overlay" style={{zIndex:70}}>
           <div className="sp-confirm-dialog">
             <div className="sp-confirm-title">Reset All Progress?</div>
-            <div className="sp-confirm-message">This will permanently delete all your photos, coins, and settings. This cannot be undone.</div>
+            <div className="sp-confirm-message">This will permanently delete your photos, coins, gear, duel records, trail finds, and settings. This cannot be undone.</div>
             <div className="sp-confirm-actions">
               <button className="sp-confirm-btn sp-confirm-btn-cancel" onClick={()=>setShowResetConfirm(false)}>Cancel</button>
               <button className="sp-confirm-btn sp-confirm-btn-danger" onClick={()=>{
@@ -3014,6 +3128,7 @@ export default function App() {
 
       <div className="sp-sky" aria-hidden="true" />
       <div ref={containerRef} className="sp-3d" />
+      {visitor&&<TrailDialogue visitor={visitor} progress={trailProgress} close={leaveDialogue} complete={finishFavor} />}
       <div className={`sp-sleep-transition${sleepFade?" sp-sleep-transition-active":""}`} aria-hidden="true" />
 
       {/* Flash */}
@@ -3028,13 +3143,14 @@ export default function App() {
       </div>
       {uiPhase==="fishing"&&(
         <div className="sp-bite-progress sp-hud-box" aria-live="polite">
-          <span>Waiting for a bite</span>
-          <span ref={biteCountdownRef}>...</span>
+          <span>{castBaitRef.current?"Waiting with bait":"Waiting for a bite"}</span>
           <div className="sp-bite-progress-track"><div ref={biteProgressRef} className="sp-bite-progress-fill" /></div>
         </div>
       )}
       {uiPhase==="bite"&&(
-        <div className="sp-bite-alert sp-hud-box" role="alert">BITE! Tap or click the pond to reel</div>
+        <div className="sp-bite-alert sp-hud-box" role="alert" style={{pointerEvents:"auto",animation:"none",padding:0}}>
+          <button type="button" className="min-h-11 px-4 text-sm text-[#ffda85]" onClick={hookFish}>BITE! Hook fish <span className="ml-1 font-pond text-lg">(Space)</span></button>
+        </div>
       )}
       {saveNotice&&<div className="sp-save-notice" role="status">{saveNotice}</div>}
 
@@ -3044,26 +3160,50 @@ export default function App() {
           <div className="sp-store-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
             <div className="sp-sleep-title">🏪 POND SHOP</div>
             <div className="sp-store-balance">🪙 {fishCoins} coins</div>
+            <p className="text-base leading-tight text-[#fff0cc]">Pick one stocked advantage before a supported duel. It’s spent when the duel starts. Gear can be stolen; unused supplies stay yours.</p>
+            {fishCoins<0&&<p className="text-base leading-tight text-[#fff0cc]">In debt? Fish the Shallows for 5-coin common catches and watch for Reel Rally. The mountain has a repeatable coin secret, too.</p>}
             <div className="sp-store-grid">
+              <div className="sp-store-item">
+                <div className="sp-store-icon" aria-hidden="true">🪱</div>
+                <div className="sp-store-info">
+                  <div className="sp-store-name">Pond Bait</div>
+                  <div className="sp-store-desc">45% shorter bite wait and better rare and legendary odds. Spend one bait only if you lose a baited duel. In stock: {duels.bait}.</div>
+                </div>
+                <button type="button" className="sp-store-buy min-h-11" aria-label={`Buy ${BAIT.pack} bait for ${BAIT.price} coins`}
+                  disabled={fishCoins<BAIT.price} onClick={()=>buySupply("bait")}>+{BAIT.pack} / {BAIT.price}¢</button>
+              </div>
+              {ADVANTAGE_IDS.map(id=>{
+                const {name,price,icon,description}=ADVANTAGES[id];
+                return <div key={id} className="sp-store-item">
+                  <div className="sp-store-icon" aria-hidden="true">{icon}</div>
+                  <div className="sp-store-info">
+                    <div className="sp-store-name">{name}</div>
+                    <div className="sp-store-desc">{description} In stock: {duels.advantages[id]}.</div>
+                  </div>
+                  <button type="button" className="sp-store-buy min-h-11" aria-label={`Buy ${name} for ${price} coins`}
+                    disabled={fishCoins<price} onClick={()=>buySupply(id)}>{price}¢</button>
+                </div>;
+              })}
               {SHOP_ITEMS.map(item=>{
                 const owned=ownedItems.has(item.id);
+                const stolenBy=duels.stolenItems[item.id];
                 const canAfford=fishCoins>=item.cost;
                 return(
                   <div key={item.id} className={`sp-store-item${owned?" sp-store-owned":""}`}>
                     <div className="sp-store-icon">{item.icon}</div>
                     <div className="sp-store-info">
                       <div className="sp-store-name">{item.name}</div>
-                      <div className="sp-store-desc">{item.desc}</div>
+                    <div className="sp-store-desc">{stolenBy?`Held by ${CREATURES.find(c=>c.id===stolenBy)?.name??"a challenger"}. Beat that species to recover it.`:item.desc}</div>
                     </div>
                     <button
                       className="sp-store-buy"
-                      disabled={owned||!canAfford}
+                      disabled={owned||Boolean(stolenBy)||!canAfford}
                       onClick={()=>{
-                        if(owned||!canAfford) return;
+                        if(owned||stolenBy||!canAfford) return;
                         setFishCoins(p=>p-item.cost);
                         setOwnedItems(p=>new Set([...p,item.id]));
                       }}
-                    >{owned?"OWNED":`🪙${item.cost}`}</button>
+                    >{stolenBy?"STOLEN":owned?"OWNED":`🪙${item.cost}`}</button>
                   </div>
                 );
               })}
@@ -3105,7 +3245,7 @@ export default function App() {
                     {key:"master",label:"Master",hint:"overall mix"},
                     {key:"music",label:"Music",hint:"background tracks"},
                     {key:"sfx",label:"SFX",hint:"casting, reeling, catches"},
-                    {key:"ambience",label:"Ambience",hint:"wind, birds, crickets"},
+                    {key:"ambience",label:"Ambience",hint:"warm tones and fire crackle"},
                   ].map(row => (
                     <div key={row.key} className="sp-settings-form-row">
                       <div className="sp-settings-form-label-wrap">
@@ -3134,6 +3274,16 @@ export default function App() {
                         <div className="sp-settings-form-hint">ripples, splashes, rain</div>
                       </div>
                       <button type="button" className={`sp-settings-toggle-btn ${settings.waterSounds ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Water sounds" aria-pressed={settings.waterSounds} onClick={() => setSettings(s=>({...s,waterSounds:!s.waterSounds}))}>
+                        <span className="sp-settings-toggle-track" />
+                        <span className="sp-settings-toggle-knob" />
+                      </button>
+                    </div>
+                    <div className="sp-settings-card-row">
+                      <div className="sp-settings-form-label-wrap">
+                        <div className="sp-settings-form-label">Vibration</div>
+                        <div className="sp-settings-form-hint">haptics on bites and wins</div>
+                      </div>
+                      <button type="button" className={`sp-settings-toggle-btn ${settings.vibration ? "sp-settings-toggle-btn-on" : ""}`} aria-label="Vibration" aria-pressed={settings.vibration} onClick={() => setSettings(s=>({...s,vibration:!s.vibration}))}>
                         <span className="sp-settings-toggle-track" />
                         <span className="sp-settings-toggle-knob" />
                       </button>
@@ -3167,9 +3317,9 @@ export default function App() {
                       <div className="sp-settings-form-hint">render resolution preset</div>
                     </div>
                     <div className="sp-settings-resolution-picker">
-                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>‹</button>
+                      <button className="sp-settings-step-btn" aria-label="Decrease render quality" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Ultra":s.qualityPreset==="Medium"?"Low":s.qualityPreset==="High"?"Medium":"High") }))}>‹</button>
                       <div className="sp-settings-resolution-value">{settings.qualityPreset}</div>
-                      <button className="sp-settings-step-btn" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>›</button>
+                      <button className="sp-settings-step-btn" aria-label="Increase render quality" onClick={()=>setSettings(s=>({...s,qualityPreset:(s.qualityPreset==="Low"?"Medium":s.qualityPreset==="Medium"?"High":s.qualityPreset==="High"?"Ultra":"Low") }))}>›</button>
                     </div>
                   </div>
 
@@ -3319,6 +3469,8 @@ export default function App() {
                       ["Reel In","Hold LMB"],
                       ["Move","WASD"],
                       ["Sprint","Shift"],
+                      ["Climb / Leaf glide","Hold F + move / F at a high edge"],
+                      ["Talk nearby","E"],
                       ["Journal","J"],
                       ["Shop","B"],
                       ["Pause / Options","Esc"],
@@ -3346,7 +3498,10 @@ export default function App() {
                       </span>
                     </button>
                     <button className="sp-settings-action-btn" onClick={()=>{
-                      const dock={x:0,z:1.7};
+                      const dock=HOME;
+                      clearMovementInputs();waypointsRef.current=[];
+                      travelRef.current.mode="walk";travelRef.current.vertical=0;
+                      travelRef.current.stamina=featherCapacity(trailProgressRef.current);
                       CHAR_POS.x=dock.x;
                       CHAR_POS.z=dock.z;
                       CHAR_POS.y=getTerrainHeight(dock.x,dock.z)-CHAR_FOOT_HEIGHT;
@@ -3354,6 +3509,9 @@ export default function App() {
                       moveTargetActiveRef.current=false;
                       charLerpRef.current.set(dock.x, CHAR_POS.y, dock.z);
                       charTargetRef.current.copy(charLerpRef.current);
+                      travelRef.current.safe.copy(charLerpRef.current);
+                      zoneRef.current="Home Pond";setZone("Home Pond");
+                      visitorRef.current=null;setNearVisitor(null);
                       addFloatText(dock.x,CHAR_POS.y+3,dock.z,"Unstuck — back at the dock!","#86fff1");
                       closeSettings();
                     }}>
@@ -3382,8 +3540,8 @@ export default function App() {
       {/* ── SLEEP MENU ─────────────────────────────────────── */}
       {showSleepMenu&&(
         <div className="sp-sleep-overlay" onClick={()=>setShowSleepMenu(false)} onPointerDown={e=>e.stopPropagation()}>
-          <div className="sp-sleep-panel sp-hud-box" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
-            <div className="sp-sleep-title">REST AT TENT</div>
+          <div className="sp-sleep-panel sp-hud-box" role="dialog" aria-labelledby="sleep-title" onClick={e=>e.stopPropagation()} onPointerDown={e=>e.stopPropagation()}>
+            <div id="sleep-title" className="sp-sleep-title">REST AT TENT</div>
             <div className="sp-sleep-subtitle">Sleep through the night or choose a moment...</div>
             {([
               {label:"🌙 NIGHT",icon:"🌙",t:0.0},
@@ -3393,9 +3551,9 @@ export default function App() {
               {label:"🌇 GOLDEN HOUR",icon:"🌇",t:0.65},
               {label:"🌆 DUSK",icon:"🌆",t:0.75},
             ] as {label:string;icon:string;t:number}[]).map(opt=>(
-              <button key={opt.label} className="sp-sleep-btn" onClick={()=>sleepToTime(opt.t)}>{opt.label}</button>
+              <button key={opt.label} autoFocus={opt.t===0} className="sp-sleep-btn min-h-11" onClick={()=>{sleepToTime(opt.t);rootRef.current?.focus();}}>{opt.label}</button>
             ))}
-            <button className="sp-sleep-close" onClick={()=>setShowSleepMenu(false)}>CANCEL</button>
+            <button className="sp-sleep-close min-h-11" onClick={()=>{setShowSleepMenu(false);rootRef.current?.focus();}}>CANCEL</button>
           </div>
         </div>
       )}
@@ -3412,20 +3570,15 @@ export default function App() {
         </div>
       )}
 
-      {/* ── REEL meter ──────────────────────────────────────── */}
-      {uiPhase==="reeling"&&(
-        <div className="sp-reel-wrap sp-hud-box">
-          <div className="sp-reel-label">KEEP IN THE ZONE</div>
-          <div className="sp-reel-bar">
-            <div ref={reelTargetRef} className="sp-reel-zone" style={{left:"39%",width:"22%"}} />
-            <div ref={reelMeterFillRef} className="sp-reel-ind" style={{left:"calc(50% - 8px)"}} />
-          </div>
-          <div className="sp-hold-bar">
-            <div ref={reelHoldFillRef} className="sp-hold-fill" style={{width:"0%"}} />
-          </div>
-          <div className="sp-reel-hint">{settings.holdToReel?"Click or hold LMB to reel":"Click to jump the marker right"}</div>
-        </div>
-      )}
+      {duel&&(()=>{
+        const day=getDayState((dayTimeRef.current+gsRef.current.time/1200)%1);
+        const color=(hex:number)=>`#${hex.toString(16).padStart(6,"0")}`;
+        return <DuelOverlay duel={duel} itemName={itemName} inventory={duels.advantages} onActivate={activateAdvantage} net={ownedItems.has("bigger_net")}
+          assist={settings.fishingAssist} holdToReel={settings.holdToReel} onImpact={playArenaImpact}
+          arenaLight={{sky:color(day.skyTop),horizon:color(day.skyBot),water:color(day.waterCol),
+            glow:color(day.sunCol),night:day.starOp,sun:day.sunDisc,moon:day.moonDisc}}
+          onResolve={resolveChallenge} onReturn={returnFromChallenge} />;
+      })()}
 
       {/* ── VIEWFINDER ──────────────────────────────────────── */}
       {(uiPhase==="caught"||uiPhase==="snapping")&&viewCreature&&(
@@ -3461,7 +3614,10 @@ export default function App() {
         <div className="sp-journal-header">
           <div className="sp-jh-title">Film 'n Fish</div>
           <div className="sp-jh-sub">Field Journal &nbsp;·&nbsp; {photos.length} catches &nbsp;·&nbsp; 🪙 {fishCoins} coins</div>
-          <button className="sp-store-btn sp-journal-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
+          <div className="flex justify-center gap-2">
+            <button className="sp-store-btn sp-journal-store-btn !m-0 min-h-11" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
+            <button className="sp-store-btn sp-journal-store-btn !m-0 min-h-11" onClick={()=>{setJournalOpen(false);rootRef.current?.focus();}}>Close journal</button>
+          </div>
         </div>
         <div className="sp-journal-tabs">
           <button className={`sp-tab ${activePage===0?"sp-tab-active":""}`} onClick={()=>setActivePage(0)}>Collection</button>
@@ -3469,14 +3625,53 @@ export default function App() {
         </div>
         {activePage===0&&(
           <div className="sp-page">
-            <div className="sp-page-title">Discovered Species</div>
-            <div className="sp-journal-summary">{new Set(photos.map(p=>p.creature.id)).size} / {CREATURES.length} species discovered</div>
+            <div className="sp-page-title">Species Roster</div>
+            <div className="sp-journal-summary">{catalogEntries.filter(entry=>entry.caught).length} / {CREATURES.length} species discovered</div>
+            <div className="mt-3 grid gap-3" aria-label="Species roster">
+              {RARITY_ORDER.map(rarity=>{
+                const group=catalogEntries.filter(entry=>entry.creature.rarity===rarity);
+                return <section key={rarity} aria-label={`${RL[rarity]} species`}>
+                  <h3 className="mb-1 flex justify-between gap-2 font-pond text-lg" style={{color:RC[rarity]}}>
+                    <span>{RL[rarity]}</span><span>{group.filter(entry=>entry.caught).length} / {group.length}</span>
+                  </h3>
+                  <ol className="grid grid-cols-2 gap-2">
+                    {group.map(({creature:c,caught},i)=><li key={c.id} data-roster-state={caught?"discovered":"locked"}
+                      className={`min-w-0 border p-1.5 font-pond text-base leading-tight ${caught?"border-[#ac7745] bg-[#382215] text-[#fff0cc]":"border-dashed border-[#806049] bg-[#291b14] text-[#dfc5a2]"}`}>
+                      <FishPortrait id={c.id} animate={false} silhouette={!caught} closeup className="mb-1 h-14 w-full" />
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-1">
+                        <strong>{caught?c.name:"Undiscovered"}</strong>
+                        <span>{String(i+1).padStart(2,"0")}</span>
+                      </div>
+                      <p className="mt-0.5 text-sm">{caught?`${caught.sizeCm} cm · ${fishValue(c)} coins`:"No photo yet"}</p>
+                    </li>)}
+                  </ol>
+                </section>;
+              })}
+            </div>
+            <section aria-label="Duel records" className="my-3 border-2 border-[#9a6b43] bg-[#3b2519] p-3 font-pond text-lg leading-tight text-[#fff0cc]">
+              <h3 className="mb-2 font-pixel text-xs leading-relaxed text-[#ffdb8c]">DUEL RECORDS</h3>
+              <ul className="divide-y divide-[#a87954]">
+                {CREATURES.map(c=>{
+                  const {wins,losses,draws}=duelRecordFor(duels.records,c.id);
+                  const held=Object.keys(duels.stolenItems).filter(item=>duels.stolenItems[item]===c.id);
+                  return <li key={c.id} className="py-2">
+                    <div className="flex items-center gap-2">
+                      {held.length>0&&<FishPortrait id={c.id} gear={held[0]} animate={false} className="w-16 shrink-0 border border-[#a87954]" />}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap justify-between gap-x-3"><strong>{c.name}</strong><span>{wins+losses+draws} played · {wins} won · {losses} lost · {draws} drawn</span></div>
+                        {held.length>0&&<p className="text-[#ffcf7e]">{c.name} has your {held.map(itemName).join(", ")}. Hook and beat this species to get it back.</p>}
+                      </div>
+                    </div>
+                  </li>;
+                })}
+              </ul>
+            </section>
             {photos.length>0&&<>
               <div className="sp-page-title" style={{marginTop:18}}>Photos</div>
               <div className="sp-loose-grid">
                 {photos.map(ph=>(
                   <button type="button" key={ph.id} className={`sp-loose-ph ${selectedPhoto===ph.id?"sp-ph-sel":""}`} aria-label={`${ph.creature.name}, ${RL[ph.creature.rarity]}, ${ph.sizeCm} centimeters`} onClick={e=>handleJournalPhotoClick(ph.id,e)}>
-                    <img src={ph.photoUrl} alt={ph.creature.name} className="sp-loose-img"/>
+                    <FishPrint id={ph.creature.id} url={ph.photoUrl} className="sp-loose-img" style={{aspectRatio:"1",background:"#17383e"}} />
                     <div className="sp-ph-name" style={{color:RC[ph.creature.rarity]}}>{ph.creature.name} · {RL[ph.creature.rarity]}</div>
                     {ph.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
                   </button>
@@ -3489,8 +3684,9 @@ export default function App() {
         {activePage===1&&(
           <div className="sp-page">
             <div className="sp-page-title">Scrapbook</div>
+            <p className="sp-journal-summary mb-2">{photos.filter(photo=>photo.slot!==null).length} / {ALBUM_SLOT_COUNT} slots filled</p>
             <div className="sp-slots">
-              {Array.from({length:6},(_,i)=>{
+              {Array.from({length:ALBUM_SLOT_COUNT},(_,i)=>{
                 const sp=photos.find(p=>p.slot===i);
                 return (
                   <button type="button" key={i} className={`sp-slot ${sp?"sp-slot-full":""}${selectedPhoto!==null&&!sp?" sp-slot-target":""}`} aria-label={sp?`Album slot ${i+1}: ${sp.creature.name}, ${RL[sp.creature.rarity]}`:`Album slot ${i+1}${selectedPhoto!==null?", place selected photo here":""}`} onClick={e=>{
@@ -3500,7 +3696,7 @@ export default function App() {
                     else handleSlotClick(i);
                   }}>
                     {sp?<div className="sp-slot-ph">
-                      <img src={sp.photoUrl} alt="" style={{width:"100%",display:"block",borderRadius:"2px"}}/>
+                      <FishPrint id={sp.creature.id} url={sp.photoUrl} style={{width:"100%",aspectRatio:"1",display:"block",borderRadius:"2px",background:"#17383e"}} />
                       <div className="sp-slot-name" style={{color:RC[sp.creature.rarity]}}>{sp.creature.name} · {RL[sp.creature.rarity]}</div>
                       {sp.stickers.map((s,si)=><div key={si} className="sp-sticker-on" style={{left:s.x+"%",top:s.y+"%",transform:`rotate(${s.angle}deg)`}}>{s.emoji}</div>)}
                     </div>:<div className="sp-slot-empty">{selectedPhoto!==null?"↓ place here":`Slot ${i+1}`}</div>}
@@ -3511,7 +3707,7 @@ export default function App() {
             <div className="sp-page-title" style={{marginTop:16}}>Stickers</div>
             <div className="sp-sticker-hint">{stickerMode?`placing ${stickerMode} — click a photo`:"select a sticker, then click a photo"}</div>
             <div className="sp-sticker-row">
-              {STICKER_PALETTE.map(s=>(
+              {[...STICKER_PALETTE,...trailStickers(trailProgress)].map(s=>(
                 <button key={s} className={`sp-sticker-btn ${stickerMode===s?"sp-sticker-on-btn":""}`} onClick={()=>{setStickerMode(p=>p===s?null:s);initAudio();}}>{s}</button>
               ))}
             </div>
@@ -3533,6 +3729,14 @@ export default function App() {
             >
               <div ref={touchJoystickRef} className="sp-touch-joystick-knob" />
             </div>
+            <div className="flex gap-2">
+            <button type="button" className="sp-touch-cast !text-sm !font-pond" aria-label="Hold to climb or open leaf glider"
+              onPointerDown={e=>{e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);startTravel();}}
+              onPointerUp={()=>{travelRef.current.held=false;}} onPointerCancel={()=>{travelRef.current.held=false;}}
+              onLostPointerCapture={()=>{travelRef.current.held=false;}}
+              onKeyDown={e=>{if(e.key===" "||e.key==="Enter"){e.preventDefault();if(!e.repeat)startTravel();}}}
+              onKeyUp={()=>{travelRef.current.held=false;}}
+            >LEAF</button>
             <button
               type="button"
               className="sp-touch-cast"
@@ -3540,23 +3744,42 @@ export default function App() {
               onPointerUp={e=>{e.preventDefault();e.stopPropagation();releaseChargingCast();}}
               onPointerCancel={e=>{e.preventDefault();e.stopPropagation();releaseChargingCast();}}
             >CAST</button>
+            </div>
           </div>
 
           {/* Journal toggle */}
-          <button className={`sp-jbtn ${journalOpen?"sp-jbtn-open":""}`} onClick={()=>{setJournalOpen(j=>!j);audioRef.current?.playPageTurn();initAudio();}} title="Field Journal">
+          <button className={`sp-jbtn ${journalOpen?"sp-jbtn-open":""}`} onClick={()=>{setJournalOpen(j=>!j);audioRef.current?.playPageTurn();initAudio();}} aria-expanded={journalOpen} aria-label="Field Journal" title="Field Journal">
             <span>📖</span>
             {photos.length>0&&!journalOpen&&<span className="sp-jbadge">{photos.length}</span>}
           </button>
 
           <button className={`sp-settings-toggle ${journalOpen?"sp-settings-toggle-journal-open":""}`} onClick={()=>{ initAudio(); setShowSettings(true); }} title="Settings">⚙</button>
 
+          {hudVisible&&!journalOpen&&<aside aria-label="Trail status" className="pointer-events-none fixed bottom-[7.7rem] left-3 z-40 grid w-48 gap-0.5 border-2 border-[#c6985d] bg-[#2a190f] px-2.5 py-2 font-pond text-base leading-tight text-[#fff0cc] md:bottom-4">
+            <strong className="font-[Caveat] text-2xl leading-none" data-zone={zone}>{zone}</strong>
+            <span>Lucky feathers {featherCapacity(trailProgress)} · Shells {shellCount(trailProgress)}</span>
+            <progress ref={staminaRef} max={featherCapacity(trailProgress)} defaultValue={featherCapacity(trailProgress)} aria-label="Climbing and gliding stamina" className="h-2 w-full accent-[#dfac62]" />
+            <span className="text-sm text-[#f1d4a6]">{zone==="Home Pond"?"Trail starts east of the dock":"Hold F to climb · F at a high edge"}</span>
+            {nearVisitor&&uiPhase==="idle"&&<button type="button" className="pointer-events-auto mt-1 min-h-11 border border-[#e4bb83] bg-[#6e4329] px-2 text-left text-[#fff3d6] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#fff1c2]" onClick={()=>greet(nearVisitor)}>Talk to {nearVisitor.name} · E</button>}
+          </aside>}
+
           {/* Top-right HUD cluster */}
-          <div className="sp-hud-right-cluster" onPointerDown={e=>e.stopPropagation()}>
-            <button className="sp-store-btn sp-hud-store-btn" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
+          {!journalOpen&&<div className="sp-hud-right-cluster" onPointerDown={e=>e.stopPropagation()}>
+            <button className="sp-store-btn sp-hud-store-btn min-h-11" onClick={()=>setShowStore(s=>!s)} title="Shop">🏪 SHOP</button>
             <div className="sp-coin-hud sp-hud-box" onPointerDown={e=>e.stopPropagation()}>
               <span className="sp-coin-val">🪙 {fishCoins}</span>
             </div>
-          </div>
+            <button type="button" aria-label={`Use bait on next cast (${duels.bait} available)`} aria-pressed={!shallows&&baitEnabled&&duels.bait>0}
+              disabled={duels.bait===0||uiPhase!=="idle"} onClick={()=>{setShallows(false);setBaitEnabled(p=>shallows||!p);}}
+              className={`sp-hud-box min-h-11 px-2 font-pond text-lg leading-tight ${baitEnabled&&duels.bait>0?"!border-[#e5b958] text-[#ffdf92]":"text-[#f8e5be]"} disabled:cursor-default`}>
+              Bait {duels.bait} · {!shallows&&baitEnabled&&duels.bait>0?"On":"Off"}
+            </button>
+            <button type="button" aria-label="Fish the Shallows (common fish only, no bait)" aria-pressed={shallows}
+              disabled={uiPhase!=="idle"} onClick={()=>{setShallows(p=>!p);setBaitEnabled(false);}}
+              className={`sp-hud-box min-h-11 px-2 font-pond text-lg leading-tight focus-visible:outline-2 focus-visible:outline-offset-2 ${shallows?"!border-[#e5b958] text-[#ffdf92]":"text-[#f8e5be]"}`}>
+              Shallows · {shallows?"On":"Off"}
+            </button>
+          </div>}
 
           <div className="sp-compass sp-hud-box" aria-label="Compass" style={{transform:`scale(${settings.compassScale})`,transformOrigin:"top right"}}>
             <div className="sp-compass-pointer" />
@@ -3575,7 +3798,7 @@ export default function App() {
 
 
           {/* Idle hint */}
-          {uiPhase=="idle"&&settings.tutorialHints&&<div className="sp-hint">Hold + aim at the water &nbsp;·&nbsp; Release to cast &nbsp;·&nbsp; Right-drag to rotate camera</div>}
+          {uiPhase=="idle"&&settings.tutorialHints&&zone==="Home Pond"&&<div className="sp-hint">Hold + aim at the water &nbsp;·&nbsp; Release to cast &nbsp;·&nbsp; Right-drag to rotate camera</div>}
 
           {/* Watermark */}
           <div className="sp-watermark">FILM 'N FISH</div>
@@ -3610,9 +3833,6 @@ export default function App() {
         .sp-bird-one{ left:36%; top:31%; }
         .sp-bird-two{ left:43%; top:27%; transform:scale(0.68); animation-delay:-8s; }
         @keyframes birdGlide{ from{translate:-12px 2px} to{translate:20px -5px} }
-        .sp-sun-disc,.sp-moon-disc{ position:absolute; z-index:2; left:50%; top:35%; width:clamp(42px,6vw,86px); aspect-ratio:1; border-radius:50%; transform:translate(-50%,-50%); pointer-events:none; transition:left 1.2s ease,top 1.2s ease,opacity 1.4s ease; }
-        .sp-sun-disc{ background:radial-gradient(circle at 35% 30%,#fff8da 0%,#ffd99a 42%,#f49a73 100%); box-shadow:0 0 22px rgba(255,199,143,0.22); }
-        .sp-moon-disc{ width:clamp(30px,4vw,58px); background:radial-gradient(circle at 35% 30%,#f5fbff 0%,#bcd9e9 72%,#829fb9 100%); box-shadow:0 0 16px rgba(188,220,255,0.2); }
         .sp-sleep-transition{ position:absolute; inset:0; z-index:99; pointer-events:none; background:#050916; opacity:0; transition:opacity 0.28s ease; }
         .sp-sleep-transition-active{ opacity:1; transition-duration:0.28s; }
 
@@ -3720,14 +3940,6 @@ export default function App() {
         }
 
         /* ── Reel meter ──────────────────────────────────────── */
-        .sp-reel-wrap{ position:absolute; bottom:72px; left:50%; transform:translateX(-50%); z-index:35; padding:16px 28px 14px; min-width:420px; max-width:580px; width:62vw; }
-        .sp-reel-label{ font-family:'Press Start 2P',monospace; font-size:9px; color:#f0e0c0; text-align:center; margin-bottom:16px; letter-spacing:1px; }
-        .sp-reel-bar{ position:relative; height:28px; background:#1a0c04; border-radius:2px; overflow:hidden; border:2px solid #6a3810; }
-        .sp-reel-zone{ position:absolute; top:0; height:100%; background:rgba(200,120,20,0.32); border-left:2px solid #c87828; border-right:2px solid #c87828; transition:left 0.16s ease-out,width 0.16s ease-out; }
-        .sp-reel-ind{ position:absolute; top:3px; height:calc(100% - 6px); width:12px; border-radius:2px; background:#e09030; box-shadow:0 0 6px rgba(220,140,40,0.7); transition:left 0.16s cubic-bezier(.2,.8,.2,1); }
-        .sp-hold-bar{ margin-top:8px; height:10px; background:#1a0c04; border-radius:2px; overflow:hidden; border:2px solid #6a3810; }
-        .sp-hold-fill{ height:100%; border-radius:1px; background:#508030; transition:width 0.1s; }
-        .sp-reel-hint{ font-family:'VT323',monospace; font-size:15px; color:#907060; text-align:center; margin-top:10px; }
 
         /* ── Viewfinder / camera ─────────────────────────────── */
         .sp-overlay{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,4,10,0.92); z-index:50; }
@@ -3782,7 +3994,7 @@ export default function App() {
         .sp-journal::-webkit-scrollbar{ width:4px; }
         .sp-journal::-webkit-scrollbar-thumb{ background:#6a3810; border-radius:2px; }
         .sp-journal-header{ padding:20px 18px 14px; border-bottom:3px solid #c87828; text-align:center; background:#1a0c04; }
-        .sp-jh-title{ font-family:'Press Start 2P',monospace; font-size:11px; color:#f0e0c0; margin-bottom:6px; line-height:1.8; }
+        .sp-jh-title{ font-family:'Press Start 2P',monospace; font-size:12px; color:#f0e0c0; margin-bottom:6px; line-height:1.8; }
         .sp-jh-sub{ font-family:'VT323',monospace; font-size:17px; color:#c8a77f; margin-bottom:10px; }
         .sp-journal-store-btn{ display:block; margin:0 auto; font-family:'Press Start 2P',monospace; font-size:8px; padding:6px 10px; background:#3d2010; border:2px solid #c87828; border-radius:3px; color:#f0e0c0; cursor:pointer; transition:all 0.1s; }
         .sp-journal-store-btn:hover{ background:#4e2c18; border-color:#e8a030; }
@@ -3794,7 +4006,7 @@ export default function App() {
         .sp-page-title{ font-family:'Press Start 2P',monospace; font-size:8px; color:#e8a030; margin-bottom:12px; padding-bottom:8px; border-bottom:2px solid #4e2c18; letter-spacing:1px; }
         .sp-cat-row{ display:flex; align-items:center; gap:10px; padding:8px 10px; margin-bottom:3px; border-radius:3px; border:2px solid transparent; transition:all 0.15s; cursor:default; }
         .sp-cat-caught{ background:#3d2010; border-color:#6a3810; }
-        .sp-cat-row:not(.sp-cat-caught){ opacity:0.45; }
+        .sp-cat-row:not(.sp-cat-caught){ opacity:0.65; }
         .sp-check{ width:18px; height:18px; border-radius:2px; border:2px solid; display:flex; align-items:center; justify-content:center; font-size:11px; color:#1a0c04; flex-shrink:0; transition:background 0.2s; font-weight:900; }
         .sp-cname{ font-family:'VT323',monospace; font-size:19px; line-height:1; flex:1; color:#f0e0c0; text-shadow:1px 1px 0 #1a0c04; }
         .sp-crar{ font-family:'VT323',monospace; font-size:16px; line-height:1; color:#f0d080; text-shadow:1px 1px 0 #1a0c04; }
@@ -3851,7 +4063,7 @@ export default function App() {
         .sp-watermark{ position:fixed; bottom:14px; right:18px; color:rgba(200,140,80,0.1); font-family:'Press Start 2P',monospace; font-size:9px; letter-spacing:3px; pointer-events:none; z-index:40; }
         .sp-hud-right-cluster{ position:fixed; top:16px; right:16px; display:flex; align-items:center; gap:8px; z-index:65; }
         .sp-coin-hud{ display:flex; align-items:center; gap:10px; padding:6px 12px; }
-        .sp-coin-val{ font-family:'Press Start 2P',monospace; font-size:10px; color:#f0d080; }
+        .sp-coin-val{ font-family:'Press Start 2P',monospace; font-size:10px; color:#f0d080; white-space:nowrap; }
         .sp-store-btn{ font-family:'Press Start 2P',monospace; font-size:8px; color:#f0e0c0; background:#3a1c08; border:2px solid #c87828; border-radius:4px; padding:5px 8px; cursor:pointer; }
         .sp-hud-store-btn{ padding:6px 10px; white-space:nowrap; }
         .sp-store-btn:hover{ background:#5a2c10; border-color:#e8a030; }
@@ -3952,7 +4164,6 @@ export default function App() {
           .sp-touch-joystick-knob{ width:42px; height:42px; border:2px solid #e8a030; border-radius:50%; background:rgba(106,56,16,0.88); transition:transform 0.04s linear; }
           .sp-touch-cast{ width:72px; height:72px; border:3px solid #e8a030; border-radius:50%; background:rgba(42,22,8,0.92); color:#f0e0c0; font:9px 'Press Start 2P',monospace; touch-action:none; pointer-events:auto; }
           .sp-hint{ bottom:116px; max-width:calc(100vw - 20px); font-size:14px; white-space:normal; text-align:center; }
-          .sp-reel-wrap{ bottom:120px; width:calc(100vw - 24px); min-width:0; padding:14px 12px; }
           .sp-settings-panel{ width:calc(100vw - 20px); min-width:0; max-height:90dvh; padding:14px 12px; }
           .sp-settings-tabs{ grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
           .sp-settings-tab{ padding:7px 4px; font-size:7px; }
@@ -3967,6 +4178,16 @@ export default function App() {
           .sp-vf{ width:min(248px,60vw); height:auto; aspect-ratio:1; }
           .sp-vf-camera-body{ max-width:calc(100vw - 20px); }
           .sp-sleep-panel{ min-width:0; width:calc(100vw - 28px); padding:22px 18px; }
+        }
+        @media (max-width:560px){
+          .sp-hud-right-cluster{ top:72px; inset-inline:12px; display:grid; grid-template-columns:minmax(52px,.8fr) minmax(46px,1fr) minmax(60px,1.15fr) minmax(77px,1.3fr); align-items:stretch; gap:5px; }
+          .sp-hud-right-cluster > *{ box-sizing:border-box; min-width:0; width:100%; }
+          .sp-hud-right-cluster .sp-hud-box{ padding-inline:5px; line-height:1; }
+          .sp-hud-right-cluster > .sp-coin-hud{ width:max-content; justify-self:center; }
+          .sp-coin-hud{ min-height:44px; justify-content:center; }
+          .sp-compass{ top:132px; }
+          .sp-bite-progress{ top:222px; }
+          .sp-jbtn-open,.sp-settings-toggle-journal-open{ visibility:hidden; }
         }
         @media (prefers-reduced-motion:reduce){
           *,*::before,*::after{ animation-duration:0.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:0.01ms !important; }

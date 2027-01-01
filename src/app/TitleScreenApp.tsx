@@ -406,7 +406,7 @@ export default function App({ onResetProgress }: { onResetProgress?: () => void 
             letterSpacing: "0.15em",
           }}
         >
-          v1.1.0 &nbsp;·&nbsp; BETA
+          v1.2.0 &nbsp;·&nbsp; BETA
         </div>
 
         {/* Corner ornaments */}

@@ -1,0 +1,198 @@
+.duel-sheet {
+  --duel-ink: #35251b;
+  --duel-wood: #442719;
+  --duel-amber: #e6b15d;
+  --duel-paper: #f4e8ca;
+  --duel-white: #fff8e8;
+  --duel-rule: #b69c73;
+  --duel-teal: #315d51;
+  --duel-pink: #edd0bd;
+  --duel-navy: #182b36;
+  --duel-script: 'Caveat', cursive;
+  color: var(--duel-ink);
+  background: #c5a16e;
+  border: 1px solid #a88858;
+  padding: 5px 5px 7px;
+}
+
+.duel-page {
+  position: relative;
+  border: 1px solid #95764e;
+  border-left: 7px solid #cbb587;
+  background: var(--duel-paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='25'%3E%3Cpath d='M0 24.5H64' stroke='%23aa946b' stroke-opacity='.26'/%3E%3C/svg%3E");
+}
+
+.duel-plank {
+  color: var(--duel-white);
+  background: var(--duel-wood) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='290' height='78' viewBox='0 0 290 78'%3E%3Cpath d='M0 12q40 -4 81 0t85 1 124 -2M0 68q48 3 90 1t106 0 94 -2M19 25q30 4 60 0m107 29q31 4 80 1m-139 -39q17 -9 37 -2t40 0' fill='none' stroke='%23947250' stroke-opacity='.48'/%3E%3C/svg%3E");
+  border-block: 3px double #bc8c54;
+}
+
+.duel-title {
+  font-family: var(--duel-script);
+  font-size: clamp(2.25rem, 6vw, 3.35rem);
+  line-height: .95;
+  font-weight: 700;
+  letter-spacing: .025em;
+  transform: rotate(-.6deg);
+}
+
+.duel-sheet[data-venue='arena-play'] .duel-title { font-size: clamp(1.9rem, 5vw, 2.55rem); }
+
+.duel-sticker {
+  border: 3px solid var(--duel-white);
+  outline: 1px solid #886a49;
+  rotate: 1.25deg;
+  font-family: 'VT323', monospace;
+  font-size: 1.125rem;
+  font-weight: normal;
+  line-height: 1;
+  letter-spacing: .08em;
+}
+
+.duel-photo {
+  position: relative;
+  background: var(--duel-white);
+  border: 1px solid #aa916c;
+  padding: 10px 11px 7px;
+  rotate: var(--tilt, -1.4deg);
+}
+
+.duel-photo::before, .duel-tape::before {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  width: 46px;
+  height: 16px;
+  top: -7px;
+  left: -7px;
+  rotate: -15deg;
+  background: #e6cea0;
+  clip-path: polygon(2% 5%, 99% 0, 96% 25%, 100% 43%, 96% 58%, 99% 94%, 0 100%, 5% 75%, 1% 52%, 4% 27%);
+  pointer-events: none;
+}
+
+.duel-photo:nth-of-type(2)::before { left: auto; right: -7px; rotate: 13deg; }
+.duel-photo-caption { font-family: var(--duel-script); font-weight: 700; line-height: 1; }
+
+.duel-film-picture {
+  border: 1px solid #243735;
+  border-inline-width: 8px;
+  position: relative;
+}
+
+.duel-film-picture::before, .duel-film-picture::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5' height='14'%3E%3Crect y='3' width='5' height='7' rx='1' fill='%23efe2c5'/%3E%3C/svg%3E") repeat-y;
+}
+.duel-film-picture::before { left: -7px; }
+.duel-film-picture::after { right: -7px; }
+
+.duel-scrap {
+  padding: 8px 12px 11px;
+  font-family: var(--duel-script);
+  font-weight: 600;
+  color: var(--duel-ink);
+}
+
+.duel-scrap::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: #ffedc4;
+  clip-path: polygon(0 5%, 20% 2%, 48% 4%, 73% 1%, 99% 3%, 100% 92%, 86% 96%, 80% 92%, 74% 97%, 26% 94%, 14% 97%, 9% 100%, 10% 93%, 1% 96%);
+  border-top: 2px solid #af8b56;
+}
+
+.duel-note {
+  position: relative;
+  background: #f8edcf;
+  border: 1px solid #ad9163;
+  outline: 1px dashed #b89c6f;
+  outline-offset: -5px;
+}
+
+.duel-turn {
+  border-block: 1px dashed #9d8057;
+  background: #e4ddbf;
+  color: #224e42;
+}
+
+.duel-sheet .sp-confirm-btn.duel-primary {
+  padding: .45rem 1rem;
+  background-color: #58321d;
+  border: 3px double #dfae60;
+  border-radius: 0;
+  color: #fff2cc;
+  font: 700 1.375rem/.98 var(--duel-script);
+  letter-spacing: .035em;
+  transition: background-color 120ms, transform 120ms;
+}
+.duel-sheet .sp-confirm-btn.duel-primary:hover { background-color: #714227; transform: none; }
+.duel-sheet .sp-confirm-btn.duel-primary:active { transform: translateY(2px) rotate(-1deg); }
+
+.duel-paper-button {
+  border: 1px solid #987748;
+  background-color: #fff0ca;
+  color: var(--duel-ink);
+}
+.duel-paper-button:not([aria-disabled='true']):hover { border-color: #315d51; }
+.duel-paper-button:active { transform: translateY(1px); }
+.duel-paper-button[aria-pressed='true'] { background-color: #315d51; border-color: #21463c; color: #fff8e8; }
+.duel-sheet button:focus-visible, .duel-sheet [tabindex='-1']:focus-visible {
+  outline: 2px solid #244d45;
+  outline-offset: 2px;
+}
+.duel-sheet .duel-primary:focus-visible { outline-color: #244d45; }
+
+.duel-board { border: 3px double #9d8057; background-color: #faf0d6; }
+.duel-board > button:not(:nth-child(3n)) { border-right: 1px dashed #886d49; }
+.duel-board > button:nth-child(-n+6) { border-bottom: 1px dashed #886d49; }
+
+.duel-card {
+  border: 1px solid #aa9062;
+  background-color: var(--duel-white);
+  padding: 4px 4px 9px;
+}
+.duel-card-face {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 34px;
+  height: 100%;
+  border: 1px solid #61796b;
+  background-color: #d8e0ce;
+}
+.duel-card[data-side='fish'] .duel-card-face { background-color: var(--duel-pink); border-color: #a87759; }
+.duel-card[data-side='you'] .duel-card-face { background-color: #bbd1ad; }
+
+.duel-film-frame {
+  background-color: var(--duel-navy);
+  padding: 8px 5px;
+  border: 2px solid var(--duel-navy);
+  background-repeat: repeat-x;
+  background-position: left top, left bottom;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='8'%3E%3Crect x='4' y='1' width='7' height='4' rx='1' fill='%23f3e5c5'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='8'%3E%3Crect x='4' y='3' width='7' height='4' rx='1' fill='%23f3e5c5'/%3E%3C/svg%3E");
+}
+
+.duel-film-track {
+  background: #d8c7a4 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='40'%3E%3Cpath d='M.5 0v40' stroke='%239b8868' stroke-dasharray='2 3'/%3E%3C/svg%3E");
+}
+
+.duel-stamp {
+  font: 700 1.65rem/.9 var(--duel-script);
+  text-transform: uppercase;
+  letter-spacing: .1em;
+  border: 4px double currentColor;
+  color: #8a3c31;
+  rotate: -2deg;
+  padding: .2em .45em;
+}
+.duel-stamp[data-win='true'] { color: #305e49; rotate: 2deg; }

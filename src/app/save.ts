@@ -1,3 +1,6 @@
+import { readTrail, type TrailProgress } from "./exploration";
+import { creatureSizeRange } from "./species";
+
 export type Rarity = "common" | "rare" | "legendary";
 
 export interface Creature {
@@ -42,17 +45,36 @@ export interface JournalPhoto {
   stickers: Array<{ emoji: string; x: number; y: number; angle: number }>;
 }
 
+// Slot numbers keep their original zero-based meaning; older six-slot saves
+// need no rewrite to use the expanded album.
+export const ALBUM_SLOT_COUNT = 12;
+
 export interface SavedGame {
   photos: JournalPhoto[];
   fishCoins: number;
   ownedItems: string[];
   settings: GameSettings;
+  duels: DuelProgress;
+  trail?: TrailProgress;
 }
 
-export const SAVE_VERSION = 2;
+export const ADVANTAGE_IDS = ["extra_life", "slow_ai", "peek"] as const;
+export type AdvantageId = typeof ADVANTAGE_IDS[number];
+const emptyAdvantages = (): Record<AdvantageId, number> => ({ extra_life: 0, slow_ai: 0, peek: 0 });
+
+export interface DuelProgress {
+  bait: number;
+  advantages: Record<AdvantageId, number>;
+  stolenItems: Record<string, string>;
+  records: Record<string, { wins: number; losses: number; draws: number }>;
+  lastGames: Record<string, string>;
+}
+
+export const EMPTY_DUELS: DuelProgress = { bait: 0, advantages: emptyAdvantages(), stolenItems: {}, records: {}, lastGames: {} };
+export const SAVE_VERSION = 4;
 export const SAVE_KEY = `film-n-fish-save-v${SAVE_VERSION}`;
 export const BACKUP_SAVE_KEY = `${SAVE_KEY}-backup`;
-export const LEGACY_SAVE_KEYS = ["shutter-pond-save-v1"] as const;
+export const LEGACY_SAVE_KEYS = ["film-n-fish-save-v3", "film-n-fish-save-v3-backup", "film-n-fish-save-v2", "film-n-fish-save-v2-backup", "shutter-pond-save-v1"] as const;
 
 export const DEFAULT_SETTINGS: GameSettings = {
   master: 0.72,
@@ -127,7 +149,7 @@ function readCreature(value: unknown): Creature | null {
   };
 }
 
-function readPhoto(value: unknown): JournalPhoto | null {
+function readPhoto(value: unknown): { photo: JournalPhoto; repaired: boolean } | null {
   if (!isRecord(value)) return null;
   const creature = readCreature(value.creature);
   if (
@@ -144,7 +166,7 @@ function readPhoto(value: unknown): JournalPhoto | null {
     return null;
   }
   const slot = value.slot;
-  if (slot !== null && (typeof slot !== "number" || !Number.isInteger(slot) || slot < 0 || slot > 5)) {
+  if (slot !== null && (typeof slot !== "number" || !Number.isInteger(slot) || slot < 0 || slot >= ALBUM_SLOT_COUNT)) {
     return null;
   }
   if (!Array.isArray(value.stickers)) return null;
@@ -170,13 +192,18 @@ function readPhoto(value: unknown): JournalPhoto | null {
     }
     stickers.push({ emoji: sticker.emoji, x: sticker.x, y: sticker.y, angle: sticker.angle });
   }
+  const [minSize, maxSize] = creatureSizeRange(creature.id);
+  const sizeCm = Math.min(maxSize, Math.max(minSize, value.sizeCm));
   return {
-    creature,
-    sizeCm: value.sizeCm,
-    photoUrl: value.photoUrl,
-    id: value.id,
-    slot,
-    stickers,
+    photo: {
+      creature,
+      sizeCm,
+      photoUrl: value.photoUrl,
+      id: value.id,
+      slot,
+      stickers,
+    },
+    repaired: sizeCm !== value.sizeCm,
   };
 }
 
@@ -221,13 +248,37 @@ function readSettings(value: unknown): { settings: GameSettings; repaired: boole
   return { settings, repaired };
 }
 
+const safeCount = (n: unknown): number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0;
+
+function readDuels(value: unknown, owned: string[]): DuelProgress {
+  if (!isRecord(value)) return EMPTY_DUELS;
+  const validId = (id: unknown): id is string =>
+    typeof id === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(id) &&
+    !Object.prototype.hasOwnProperty.call(Object.prototype, id);
+  const advantages = emptyAdvantages();
+  const storedAdvantages = value.advantages;
+  if (isRecord(storedAdvantages)) for (const id of ADVANTAGE_IDS) advantages[id] = safeCount(storedAdvantages[id]);
+  return {
+    bait: safeCount(value.bait),
+    advantages,
+    stolenItems: Object.fromEntries(Object.entries(isRecord(value.stolenItems) ? value.stolenItems : {})
+      .filter((entry): entry is [string, string] => validId(entry[0]) && validId(entry[1]) && !owned.includes(entry[0]))),
+    lastGames: Object.fromEntries(Object.entries(isRecord(value.lastGames) ? value.lastGames : {})
+      .filter((entry): entry is [string, string] => validId(entry[0]) && validId(entry[1]))),
+    records: Object.fromEntries(Object.entries(isRecord(value.records) ? value.records : {}).flatMap(([species, record]) =>
+      validId(species) && isRecord(record) ? [[species, {
+        wins: safeCount(record.wins), losses: safeCount(record.losses), draws: safeCount(record.draws),
+      }]] : [])),
+  };
+}
+
 function readGame(value: unknown): { game: SavedGame; repaired: boolean } | null {
   if (!isRecord(value) || !Array.isArray(value.photos) || !Array.isArray(value.ownedItems)) return null;
   if (
     typeof value.fishCoins !== "number" ||
     !Number.isFinite(value.fishCoins) ||
-    value.fishCoins < 0 ||
-    value.fishCoins > Number.MAX_SAFE_INTEGER
+    Math.abs(value.fishCoins) > Number.MAX_SAFE_INTEGER
   ) {
     return null;
   }
@@ -239,10 +290,10 @@ function readGame(value: unknown): { game: SavedGame; repaired: boolean } | null
   );
   let repaired =
     settingsResult.repaired ||
-    photos.some((photo) => photo === null) ||
+    photos.some((photo) => photo === null || photo.repaired) ||
     ownedItems.length !== value.ownedItems.length ||
     value.fishCoins !== Math.floor(value.fishCoins);
-  const validPhotos = photos.filter((photo): photo is JournalPhoto => photo !== null);
+  const validPhotos = photos.flatMap((result) => result ? [result.photo] : []);
   const usedSlots = new Set<number>();
   for (const photo of validPhotos) {
     if (photo.slot !== null && usedSlots.has(photo.slot)) {
@@ -258,6 +309,8 @@ function readGame(value: unknown): { game: SavedGame; repaired: boolean } | null
       fishCoins: Math.floor(value.fishCoins),
       ownedItems: [...new Set(ownedItems)],
       settings: settingsResult.settings,
+      duels: readDuels(value.duels, ownedItems),
+      ...(value.trail === undefined ? {} : {trail:readTrail(value.trail)}),
     },
     repaired,
   };
@@ -267,9 +320,9 @@ function parseStoredSave(raw: string): { game: SavedGame; migrated: boolean; rep
   const parsed: unknown = JSON.parse(raw);
   if (!isRecord(parsed)) return null;
   if ("version" in parsed) {
-    if (parsed.version !== SAVE_VERSION) return null;
+    if (parsed.version !== SAVE_VERSION && parsed.version !== 3 && parsed.version !== 2) return null;
     const result = readGame(parsed.data);
-    return result ? { ...result, migrated: false } : null;
+    return result ? { ...result, migrated: parsed.version !== SAVE_VERSION } : null;
   }
   const result = readGame(parsed);
   return result ? { ...result, migrated: true } : null;
@@ -305,22 +358,22 @@ export function loadSavedGame(storage: SaveStorage): SaveLoadResult {
   try {
     const backup = storage.getItem(BACKUP_SAVE_KEY);
     if (backup) {
-      const parsed = parseStoredSave(backup);
-      if (parsed) {
-        return { game: parsed.game, status: "recovered", message: "Recovered your last valid backup save." };
-      }
+      try {
+        const parsed = parseStoredSave(backup);
+        if (parsed) {
+          return { game: parsed.game, status: "recovered", message: "Recovered your last valid backup save." };
+        }
+      } catch { /* A corrupt current backup must not block older saves. */ }
     }
     for (const key of LEGACY_SAVE_KEYS) {
-      const legacy = storage.getItem(key);
-      if (!legacy) continue;
-      const parsed = parseStoredSave(legacy);
-      if (parsed) {
-        return {
-          game: parsed.game,
-          status: "migrated",
-          message: "Loaded and upgraded an older save.",
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = parseStoredSave(raw);
+        if (parsed) return {
+          game: parsed.game, status: "migrated", message: "Loaded and upgraded an older save.",
         };
-      }
+      } catch { /* A corrupt older save can still have a valid backup. */ }
     }
   } catch (error) {
     return { game: null, status: "unavailable", message: errorMessage(error) };
@@ -385,9 +438,9 @@ export function writeSavedGame(storage: SaveStorage, game: SavedGame): SaveWrite
 
   if (previous && previous !== serialized) {
     try {
-      storage.setItem(BACKUP_SAVE_KEY, previous);
+      if (parseStoredSave(previous)) storage.setItem(BACKUP_SAVE_KEY, previous);
     } catch {
-      // Keeping the new save is more important than refreshing a full-storage backup.
+      // Keep the new save if validation or backup storage fails.
     }
   }
   return { ok: true, degraded, photosKept };

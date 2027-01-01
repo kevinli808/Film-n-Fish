@@ -1,2 +1,52 @@
 @import './fonts.css';
 @import './tailwind.css';
+
+@keyframes duel-arrive {
+  from { opacity: 0; transform: translateY(10px) scale(.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes duel-travel {
+  from, to { opacity: 0; }
+  45%, 55% { opacity: 1; }
+}
+
+@keyframes duel-slide {
+  from { opacity: .5; transform: translateX(var(--entry)); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes duel-banner {
+  0% { opacity: 0; scale: 1.28; }
+  60% { opacity: 1; scale: .95; }
+  100% { opacity: 1; scale: 1; }
+}
+
+@keyframes duel-bounce {
+  40% { transform: translateY(-10%) rotate(-8deg); }
+  76% { transform: translateY(2%) rotate(4deg); }
+}
+
+@keyframes duel-confetti {
+  from { opacity: 0; transform: translateY(16px) scale(.4); }
+  19%, 64% { opacity: 1; }
+  70% { transform: translate(var(--dx), var(--dy)) rotate(var(--spin)); }
+  to { opacity: 0; transform: translate(var(--dx), 42px) rotate(var(--spin)); }
+}
+
+@keyframes duel-escape {
+  20% { transform: translate(-12%, 10%) rotate(-12deg); }
+  65% { opacity: 1; transform: translate(55%, -17%) rotate(-16deg); }
+  to { opacity: 0; transform: translate(126%, 65%) rotate(32deg) scale(.72); }
+}
+
+@keyframes duel-ripple {
+  from { opacity: 0; scale: .55; }
+  60% { opacity: .9; }
+  to { opacity: .6; scale: 1.6 1; }
+}
+
+@keyframes duel-stake {
+  24% { transform: translateY(-5px) rotate(-21deg); }
+  62% { opacity: .35; transform: translateY(7px) rotate(18deg); }
+}

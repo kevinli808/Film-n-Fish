@@ -4,6 +4,29 @@ Film 'n Fish is a low-poly fishing and field-journal game built with React, Vite
 
 ## Patch Notes
 
+### v1.2.0 — 2026-12-31
+
+#### Added
+- Fish fight back now. When a fish bites, it challenges you to a minigame. Win to catch it, lose and it escapes with your coins and bait. Rare fish can also steal one of your items, but you can win it back.
+- Minigames by rarity. Common fish play quick games like tic-tac-toe and the reel meter, rare fish play harder ones, and legendary fish take you to an arena.
+- Bait in the shop. Casting with bait makes bites faster and rare fish more likely.
+- More fish, and all fish redesigned as low-poly models.
+- The map is bigger. A creek, a waterfall grotto, a forest clearing, and a mountain lake to climb to, with lucky feathers to collect for climbing and gliding.
+- NPCs with small quests, shells to collect, and secrets to find.
+
+#### Changed
+- Minigame screens now look like journal pages and polaroids instead of generic game menus.
+
+#### Fixed
+- Returning to the game after switching tabs no longer freezes it.
+- The mountain easter egg is actually clickable now.
+- Saves are safer. A damaged save no longer overwrites the backup, and your newest journal photos are kept first.
+- The "Progress saved." message goes away on its own now.
+- The camera no longer gets stuck inside trees, and mountains are no longer black at noon.
+- Clicking to walk works on land generally, not just a thin ring of shore.
+- Holding to reel actually reels, and Space can hook and reel.
+- The Render Quality left arrow goes left.
+
 ### v1.1.0 — 2026-12-26
 
 #### Added
